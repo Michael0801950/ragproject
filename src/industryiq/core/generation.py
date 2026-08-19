@@ -67,6 +67,11 @@ class FakeLLM(GenerativeLLM):
         yield from re.findall(r"\S+\s*", self._response) or [self._response]
 
 
+# Bump when build_prompt's wording changes, so a benchmark run records which prompt
+# produced its scores (P0-4). v2 = untrusted-content fencing (P0-3).
+PROMPT_VERSION = "answer-v2"
+
+
 def build_prompt(query: str, hits: list[Hit]) -> str:
     """Assemble a grounded RAG prompt from a question and retrieved chunks.
 

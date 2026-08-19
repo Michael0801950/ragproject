@@ -14,6 +14,9 @@ from industryiq.core.conversation import Turn, format_history
 from industryiq.core.spotlighting import UNTRUSTED_PREAMBLE, format_context
 from industryiq.core.vectorstore import Hit
 
+# Bump when either prompt below changes. v2 = untrusted-content fencing (P0-3).
+PROMPT_VERSION = "chat-v2"
+
 
 def build_route_prompt(history: list[Turn], question: str, kb_description: str) -> str:
     """Prompt that classifies a question into the three answer tiers.

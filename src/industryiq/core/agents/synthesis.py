@@ -36,6 +36,10 @@ from industryiq.core.generation import GenerativeLLM
 from industryiq.core.grounding import GroundingGate, citation_caveat, verify_citations
 from industryiq.core.spotlighting import UNTRUSTED_PREAMBLE, spotlight, spotlight_inline
 
+# Bump when _synthesis_prompt changes. v2 = global citation renumbering (P0-2) +
+# untrusted-content fencing and web/corpus segmentation (P0-3).
+PROMPT_VERSION = "synthesis-v2"
+
 _EMPTY = "No results were produced for this request."
 
 

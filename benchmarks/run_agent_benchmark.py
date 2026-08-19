@@ -45,6 +45,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import gate as gate_lib
 import judge as judge_lib
 import metrics
 import textmatch
@@ -54,13 +55,19 @@ from industryiq.config import Settings, get_settings
 from industryiq.core.agents.adapters.blackboard_memory import InMemoryBlackboard
 from industryiq.core.agents.capabilities import IndustryAnalysisCapability, WebSearchCapability
 from industryiq.core.agents.executor_local import LocalExecutor
+from industryiq.core.agents.grounding import hits_from_sources
 from industryiq.core.agents.models import Plan
+from industryiq.core.agents.planner import PROMPT_VERSION as PLANNER_PROMPT_VERSION
 from industryiq.core.agents.planner import LlmPlanner
 from industryiq.core.agents.ports import Capability
+from industryiq.core.agents.synthesis import PROMPT_VERSION as SYNTHESIS_PROMPT_VERSION
 from industryiq.core.agents.synthesis import Synthesizer
 from industryiq.core.chat.adapters.routing import LlmRouter
 from industryiq.core.chat.models import RouteDecision
+from industryiq.core.chat.prompting import PROMPT_VERSION as CHAT_PROMPT_VERSION
+from industryiq.core.generation import PROMPT_VERSION as ANSWER_PROMPT_VERSION
 from industryiq.core.generation import GenerativeLLM, generate_answer
+from industryiq.core.grounding import DeterministicGroundingGate, GroundingGate, LlmGroundingGate
 from industryiq.core.retrieval import (
     FixedStrategyRouter,
     LlmQueryRewriter,
@@ -91,7 +98,25 @@ class Components:
     llm: GenerativeLLM
 
 
-def build_components(settings: Settings, backend: str, k: int, max_web_searches: int) -> Components:
+def build_grounding(mode: str, llm: GenerativeLLM) -> GroundingGate | None:
+    """Pick the grounding arm this run measures.
+
+    Defaults to ``off`` so the headline numbers stay comparable with every run recorded
+    before the gate existed. Run it twice -- ``--grounding off`` and
+    ``--grounding deterministic`` -- to see what the gate costs and buys: abstentions
+    should pull ``correctness`` down on queries the corpus cannot answer while pulling
+    ``groundedness`` up, and that trade is exactly what needs watching.
+    """
+    if mode == "deterministic":
+        return DeterministicGroundingGate()
+    if mode == "llm":
+        return LlmGroundingGate(llm)
+    return None
+
+
+def build_components(
+    settings: Settings, backend: str, k: int, max_web_searches: int, grounding_mode: str = "off"
+) -> Components:
     """Build the real router + planner + registry + executor the app serves."""
     embedder, llm = build_providers(settings)
     store = build_store(settings, backend, embedder.dim)
@@ -119,8 +144,13 @@ def build_components(settings: Settings, backend: str, k: int, max_web_searches:
         router=LlmRouter(llm, settings.chat_kb_description),
         planner=LlmPlanner(llm),
         registry=registry,
-        executor=LocalExecutor(registry, InMemoryBlackboard(), Synthesizer(llm)),
-        synthesizer=Synthesizer(llm),
+        executor=LocalExecutor(
+            registry,
+            InMemoryBlackboard(),
+            Synthesizer(llm, grounding=build_grounding(grounding_mode, llm)),
+            grounding=build_grounding(grounding_mode, llm),
+        ),
+        synthesizer=Synthesizer(llm, grounding=build_grounding(grounding_mode, llm)),
         retrieval=retrieval,
         llm=llm,
     )
@@ -136,13 +166,6 @@ def tier_of(decision: RouteDecision) -> str:
 # --------------------------------------------------------------------------- #
 # Answering (one path per tier), returning answer + grounding + fan-out
 # --------------------------------------------------------------------------- #
-def _hits_from_sources(sources: list[dict[str, Any]]) -> list[Hit]:
-    return [
-        Hit(id=str(s.get("source") or ""), score=0.0, metadata={"source": s.get("source")})
-        for s in sources
-    ]
-
-
 def answer(components: Components, tier: str, query: str, k: int) -> tuple[str, list[Hit], int]:
     """Answer ``query`` on ``tier``; return (answer, hits-for-judge, fan_out).
 
@@ -156,7 +179,11 @@ def answer(components: Components, tier: str, query: str, k: int) -> tuple[str, 
         )
         results = components.executor.execute(plan)
         run_result = components.synthesizer.synthesize(plan, results)
-        return run_result.answer, _hits_from_sources(run_result.sources), len(plan.nodes)
+        # Reuse the shared rebuild: it carries each source's chunk ``text``, which the
+        # judge needs to score groundedness and the needle matcher needs for rag_hit.
+        # The old local copy dropped text, so every complex turn was graded against an
+        # empty context -- groundedness floored and rag_hit was always False.
+        return run_result.answer, hits_from_sources(run_result.sources), len(plan.nodes)
     if tier == "retrieve":
         result = components.retrieval.gather("bench", query, [], k)
         return generate_answer(query, result.hits, components.llm), result.hits, 0
@@ -247,6 +274,8 @@ def evaluate(
             row["rag_hit"] = rag_hit
         if verdict is not None:
             row["correctness"] = verdict.correctness
+            row["groundedness"] = verdict.groundedness
+            row["citation"] = verdict.citation
         if error is not None:
             row["error"] = error
         rows.append(row)
@@ -288,7 +317,13 @@ def summarize(records: list[Record]) -> dict[str, Any]:
     judged = [r.verdict for r in records if r.verdict is not None]
     if judged:
         summary["judged"] = len(judged)
+        # All three judge axes are promoted, not just correctness: the gate needs
+        # groundedness and citation as floors, and they were being computed and thrown
+        # away. correctness moves with retrieval; groundedness catches hallucination;
+        # citation catches an answer that is right but unattributable.
         summary["correctness"] = round(_mean([v.correctness for v in judged]), 3)
+        summary["groundedness"] = round(_mean([v.groundedness for v in judged]), 3)
+        summary["citation"] = round(_mean([v.citation for v in judged]), 3)
         summary["rag_hit_rate"] = round(
             _mean([1.0 if r.rag_hit else 0.0 for r in records if r.rag_hit is not None]), 3
         )
@@ -317,6 +352,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--no-judge", action="store_true", help="Skip the LLM judge (routing/latency only)."
     )
     parser.add_argument("--judge-model", default=judge_lib.DEFAULT_JUDGE_MODEL)
+    parser.add_argument(
+        "--grounding",
+        choices=["off", "deterministic", "llm"],
+        default="off",
+        help="Grounding-gate arm to measure (default off = the pre-gate baseline).",
+    )
+    parser.add_argument(
+        "--gate",
+        action="store_true",
+        help="Fail (exit 1) when the summary falls below the quality thresholds.",
+    )
+    parser.add_argument(
+        "--thresholds",
+        type=Path,
+        default=None,
+        help="JSON file of threshold overrides; defaults to gate.DEFAULT_THRESHOLDS.",
+    )
     parser.add_argument("--label", default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--out", type=Path, default=None)
@@ -342,7 +394,7 @@ def main(argv: list[str]) -> int:
     spec = json.loads(args.queries.read_text(encoding="utf-8"))
     queries = spec["queries"][: args.limit] if args.limit is not None else spec["queries"]
 
-    components = build_components(settings, args.backend, k, max_web)
+    components = build_components(settings, args.backend, k, max_web, args.grounding)
     judge = (
         None
         if args.no_judge
@@ -363,6 +415,13 @@ def main(argv: list[str]) -> int:
         "capabilities": sorted(components.registry),
         "k": k,
         "max_web_searches": max_web,
+        "grounding": args.grounding,
+        "prompt_versions": {
+            "answer": ANSWER_PROMPT_VERSION,
+            "chat": CHAT_PROMPT_VERSION,
+            "planner": PLANNER_PROMPT_VERSION,
+            "synthesis": SYNTHESIS_PROMPT_VERSION,
+        },
         "queries_file": args.queries.name,
         "n_queries": len(queries),
         "n_chunks": count_chunks(settings.database_url) if settings.database_url else None,
@@ -387,7 +446,20 @@ def main(argv: list[str]) -> int:
     print("  SUMMARY: " + json.dumps(summary, ensure_ascii=False))
     if args.out:
         print(f"\nwrote {args.out}")
-    return 0
+
+    if not args.gate:
+        return 0
+    thresholds = (
+        gate_lib.Thresholds.from_mapping(json.loads(args.thresholds.read_text(encoding="utf-8")))
+        if args.thresholds
+        else gate_lib.DEFAULT_THRESHOLDS
+    )
+    result = gate_lib.evaluate_gate(summary, thresholds)
+    print("")
+    print(result.report())
+    # Non-zero exit is the whole point: CI has to be able to fail on quality, not just
+    # on a traceback.
+    return 0 if result.passed else 1
 
 
 if __name__ == "__main__":

@@ -19,6 +19,9 @@ from industryiq.core.agents.models import Plan, PlanNode
 from industryiq.core.agents.ports import Planner
 from industryiq.core.generation import LLM
 
+# Bump when _PROMPT changes; the planner's wording drives fan-out width.
+PROMPT_VERSION = "planner-v1"
+
 _PROMPT = """You are a planning agent. Break the user's request into subtasks, each \
 dispatched to exactly one capability below. FAN OUT into parallel subtasks -- one per \
 distinct entity/industry/company the request names -- because running them in parallel \
