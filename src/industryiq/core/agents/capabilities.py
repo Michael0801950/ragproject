@@ -188,7 +188,10 @@ class WebSearchCapability(Capability):
         content = list(getattr(message, "content", None) or [])
         return CapabilityResult(
             summary=_web_text(content),
-            data={"tool": self._tool_type},
+            # ``origin`` segments this finding downstream: synthesis labels web-derived
+            # content so the open web is not silently blended with the curated report
+            # library, which carries a different trust profile.
+            data={"tool": self._tool_type, "origin": "web"},
             sources=_web_sources(content),
         )
 

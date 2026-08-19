@@ -1,4 +1,5 @@
 from industryiq.core.generation import LLM, FakeLLM, build_prompt, generate_answer
+from industryiq.core.spotlighting import spotlight
 from industryiq.core.vectorstore import Hit
 
 
@@ -20,8 +21,10 @@ def test_build_prompt_includes_question() -> None:
 
 def test_build_prompt_numbers_context() -> None:
     prompt = build_prompt("q", _hits())
-    assert "[1] The sky is blue." in prompt
-    assert "[2] Grass is green." in prompt
+    # The marker labels the fenced chunk: numbering is trusted structure, the text
+    # inside is quarantined data (see tests/test_spotlighting.py).
+    assert f"[1] {spotlight('The sky is blue.')}" in prompt
+    assert f"[2] {spotlight('Grass is green.')}" in prompt
 
 
 def test_build_prompt_with_no_hits_states_missing_context() -> None:
@@ -40,4 +43,4 @@ def test_generate_answer_sends_assembled_prompt_to_llm() -> None:
     generate_answer("What color is the sky?", _hits(), llm)
     assert llm.last_prompt is not None
     assert "What color is the sky?" in llm.last_prompt
-    assert "[1] The sky is blue." in llm.last_prompt
+    assert f"[1] {spotlight('The sky is blue.')}" in llm.last_prompt

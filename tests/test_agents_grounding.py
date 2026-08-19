@@ -27,6 +27,7 @@ from industryiq.core.agents.synthesis import Synthesizer, merge_sources
 from industryiq.core.agents.worker import DEFAULT_QUEUE, Worker
 from industryiq.core.generation import FakeLLM
 from industryiq.core.grounding import DEFAULT_ABSTENTION, DeterministicGroundingGate
+from industryiq.core.spotlighting import spotlight_inline
 
 
 def _source(label: str, text: str = "chunk text", score: float = 0.9) -> dict[str, object]:
@@ -235,7 +236,8 @@ def test_synthesis_prompt_carries_global_markers_and_the_source_list() -> None:
     plan, results = _two_node_results()
     Synthesizer(llm).synthesize(plan, results)
     assert llm.last_prompt is not None
-    assert "[1] mck\n[2] bcg" in llm.last_prompt  # the numbered Sources block
+    sources_block = f"[1] {spotlight_inline('mck')}\n[2] {spotlight_inline('bcg')}"
+    assert sources_block in llm.last_prompt  # the numbered Sources block
     assert "finance [2]" in llm.last_prompt  # node n2 re-indexed away from its local [1]
 
 

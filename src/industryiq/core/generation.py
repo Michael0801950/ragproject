@@ -13,6 +13,7 @@ import re
 from collections.abc import Iterator
 from typing import Protocol, runtime_checkable
 
+from industryiq.core.spotlighting import UNTRUSTED_PREAMBLE, format_context
 from industryiq.core.vectorstore import Hit
 
 
@@ -69,18 +70,16 @@ class FakeLLM(GenerativeLLM):
 def build_prompt(query: str, hits: list[Hit]) -> str:
     """Assemble a grounded RAG prompt from a question and retrieved chunks.
 
-    Each chunk is numbered so the model can cite it as ``[n]``.
+    Each chunk is numbered so the model can cite it as ``[n]``, and each chunk's *text*
+    is fenced as untrusted data (see :mod:`industryiq.core.spotlighting`) -- the corpus
+    is ingested from third-party PDFs, so a chunk phrased as an instruction must not
+    read as one.
     """
-    if hits:
-        context = "\n".join(
-            f"[{i}] {hit.metadata.get('text', '')}" for i, hit in enumerate(hits, start=1)
-        )
-    else:
-        context = "(no relevant context found)"
     return (
         "Answer the question using only the context below. "
         "Cite sources as [n]. If the context does not contain the answer, say so.\n\n"
-        f"Context:\n{context}\n\n"
+        f"{UNTRUSTED_PREAMBLE}\n\n"
+        f"Context:\n{format_context(hits)}\n\n"
         f"Question: {query}\n\n"
         "Answer:"
     )

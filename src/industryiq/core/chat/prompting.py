@@ -11,6 +11,7 @@ from the neutral conversation module.
 """
 
 from industryiq.core.conversation import Turn, format_history
+from industryiq.core.spotlighting import UNTRUSTED_PREAMBLE, format_context
 from industryiq.core.vectorstore import Hit
 
 
@@ -39,21 +40,19 @@ def build_route_prompt(history: list[Turn], question: str, kb_description: str) 
 def build_chat_prompt(history: list[Turn], question: str, hits: list[Hit]) -> str:
     """Assemble the grounded answer prompt from history, question, and chunks.
 
-    Each chunk is numbered so the model can cite it as ``[n]``.
+    Each chunk is numbered so the model can cite it as ``[n]``, and each chunk's text
+    is fenced as untrusted data (:mod:`industryiq.core.spotlighting`). History and the
+    question stay unfenced: they are the user's own words, and the trust boundary here
+    is drawn around what the *corpus* supplied.
     """
-    if hits:
-        context = "\n".join(
-            f"[{i}] {hit.metadata.get('text', '')}" for i, hit in enumerate(hits, start=1)
-        )
-    else:
-        context = "(no relevant context found)"
     history_block = f"Conversation so far:\n{format_history(history)}\n\n" if history else ""
     return (
         "You are a helpful assistant. Answer the question using only the context "
         "below and the conversation so far. Cite sources as [n]. If the context "
         "does not contain the answer, say so.\n\n"
+        f"{UNTRUSTED_PREAMBLE}\n\n"
         f"{history_block}"
-        f"Context:\n{context}\n\n"
+        f"Context:\n{format_context(hits)}\n\n"
         f"Question: {question}\n\n"
         "Answer:"
     )

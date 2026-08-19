@@ -1,6 +1,7 @@
 from industryiq.core.chat.prompting import build_chat_prompt
 from industryiq.core.conversation import Turn, format_history
 from industryiq.core.retrieval.prompting import build_condense_prompt
+from industryiq.core.spotlighting import spotlight
 from industryiq.core.vectorstore import Hit
 
 
@@ -25,7 +26,7 @@ def test_condense_prompt_includes_history_and_followup() -> None:
 
 def test_chat_prompt_grounds_in_hits_and_history() -> None:
     prompt = build_chat_prompt([Turn("hi", "hello")], "what is X", [_hit("X is a thing")])
-    assert "[1] X is a thing" in prompt
+    assert f"[1] {spotlight('X is a thing')}" in prompt
     assert "Conversation so far:" in prompt
     assert "Question: what is X" in prompt
 

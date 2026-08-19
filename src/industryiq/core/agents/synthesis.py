@@ -34,6 +34,7 @@ from industryiq.core.agents.models import CapabilityResult, Plan, RunResult
 from industryiq.core.agents.ports import Blackboard
 from industryiq.core.generation import GenerativeLLM
 from industryiq.core.grounding import GroundingGate, citation_caveat, verify_citations
+from industryiq.core.spotlighting import UNTRUSTED_PREAMBLE, spotlight, spotlight_inline
 
 _EMPTY = "No results were produced for this request."
 
@@ -177,6 +178,17 @@ def _concat(ordered: list[tuple[str, CapabilityResult]]) -> str:
     return "\n\n".join(f"[{node_id}] {result.summary}" for node_id, result in ordered)
 
 
+def _origin_of(result: CapabilityResult) -> str:
+    """A short provenance label for one subtask's finding.
+
+    Web findings are segmented from corpus findings because they carry a different
+    trust profile: the report library is curated and ingested by us, the open web is
+    not. Saying which is which lets the model weigh them, and lets a reader see it.
+    """
+    origin = (result.data or {}).get("origin")
+    return "public web search" if origin == "web" else "internal report library"
+
+
 def _synthesis_prompt(
     question: str,
     ordered: list[tuple[str, CapabilityResult]],
@@ -188,13 +200,25 @@ def _synthesis_prompt(
     list is spelled out and the model is told to reuse those markers rather than
     "keep" whatever it sees -- the old wording invited it to carry through node-local
     numbers that no longer mean anything here.
+
+    Everything spliced in here is untrusted and therefore fenced: a subtask summary is
+    model output over retrieved or web content, and a source *label* is a document
+    title straight out of a third-party PDF. Only the ``[n]`` markers and the subtask
+    headings stay outside the fences -- they are structure this system emits, and
+    keeping them out is what stops a finding from minting a source.
     """
-    sources = "\n".join(f"[{i}] {source_label(src)}" for i, src in enumerate(merged, start=1))
-    parts = "\n\n".join(f"Subtask {node_id}:\n{result.summary}" for node_id, result in ordered)
+    sources = "\n".join(
+        f"[{i}] {spotlight_inline(source_label(src))}" for i, src in enumerate(merged, start=1)
+    )
+    parts = "\n\n".join(
+        f"Subtask {node_id} (via {_origin_of(result)}):\n{spotlight(result.summary)}"
+        for node_id, result in ordered
+    )
     return (
         "Combine the subtask findings below into one coherent, cited answer to the "
         "question. Cite only with the [n] markers from the Sources list -- reuse the "
         "markers already present in the findings and never invent a new number.\n\n"
+        f"{UNTRUSTED_PREAMBLE}\n\n"
         f"Question: {question}\n\n"
         f"Sources:\n{sources}\n\n"
         f"{parts}\n\nAnswer:"
