@@ -94,11 +94,19 @@ class PlanNode:
 
 @dataclass(frozen=True)
 class Plan:
-    """A decomposition of one request into a DAG of :class:`PlanNode` s."""
+    """A decomposition of one request into a DAG of :class:`PlanNode` s.
+
+    ``trimmed`` is how many subtasks the planner's node budget removed (0 = the plan
+    covers everything it decomposed the question into). It rides on the plan because
+    only the planner knows it and only synthesis can disclose it -- an answer built
+    from a trimmed plan reads exactly as complete as one built from a whole plan, so
+    the count is what lets the response say otherwise. See ``AGENT_MAX_PLAN_NODES``.
+    """
 
     run_id: str
     question: str
     nodes: tuple[PlanNode, ...]
+    trimmed: int = 0
 
     def node_ids(self) -> set[str]:
         """The set of all node ids in the plan."""

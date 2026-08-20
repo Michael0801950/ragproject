@@ -174,10 +174,15 @@ def tier_of(decision: RouteDecision) -> str:
 # --------------------------------------------------------------------------- #
 # Answering (one path per tier), returning answer + grounding + fan-out
 # --------------------------------------------------------------------------- #
-def answer(components: Components, tier: str, query: str, k: int) -> tuple[str, list[Hit], int]:
-    """Answer ``query`` on ``tier``; return (answer, hits-for-judge, fan_out).
+def answer(
+    components: Components, tier: str, query: str, k: int
+) -> tuple[str, list[Hit], int, int]:
+    """Answer ``query`` on ``tier``; return (answer, hits-for-judge, fan_out, trimmed).
 
-    ``fan_out`` is the plan's node count on the complex tier, else 0.
+    ``fan_out`` is the plan's node count on the complex tier, else 0. ``trimmed`` is how
+    many subtasks the node budget dropped after the planner declined to regroup within
+    it -- the number that says whether ``AGENT_MAX_PLAN_NODES`` is set anywhere near
+    right, and the only place a run's lost coverage is countable.
     """
     if tier == "complex":
         plan: Plan = components.planner.plan(
@@ -191,11 +196,16 @@ def answer(components: Components, tier: str, query: str, k: int) -> tuple[str, 
         # judge needs to score groundedness and the needle matcher needs for rag_hit.
         # The old local copy dropped text, so every complex turn was graded against an
         # empty context -- groundedness floored and rag_hit was always False.
-        return run_result.answer, hits_from_sources(run_result.sources), len(plan.nodes)
+        return (
+            run_result.answer,
+            hits_from_sources(run_result.sources),
+            len(plan.nodes),
+            plan.trimmed,
+        )
     if tier == "retrieve":
         result = components.retrieval.gather("bench", query, [], k)
-        return generate_answer(query, result.hits, components.llm), result.hits, 0
-    return components.llm.generate(query), [], 0  # simple: plain LLM reply
+        return generate_answer(query, result.hits, components.llm), result.hits, 0, 0
+    return components.llm.generate(query), [], 0, 0  # simple: plain LLM reply
 
 
 # --------------------------------------------------------------------------- #
@@ -208,6 +218,7 @@ class Record:
     actual_tier: str
     routed_ok: bool
     fan_out: int
+    trimmed: int
     route_ms: float
     answer_ms: float
     rag_hit: bool | None
@@ -227,7 +238,7 @@ def evaluate(
         expected = q["expected_tier"]
         error: str | None = None
         actual = ""
-        fan_out = 0
+        fan_out = trimmed = 0
         route_ms = answer_ms = 0.0
         hits: list[Hit] = []
         text = ""
@@ -237,7 +248,7 @@ def evaluate(
             route_ms = (time.perf_counter() - t0) * 1000
             actual = tier_of(decision)
             t1 = time.perf_counter()
-            text, hits, fan_out = answer(components, actual, q["query"], k)
+            text, hits, fan_out, trimmed = answer(components, actual, q["query"], k)
             answer_ms = (time.perf_counter() - t1) * 1000
         except Exception as exc:  # noqa: BLE001 -- record and keep the paid run going
             error = f"{type(exc).__name__}: {exc}"
@@ -262,6 +273,7 @@ def evaluate(
                 actual,
                 routed_ok,
                 fan_out,
+                trimmed,
                 route_ms,
                 answer_ms,
                 rag_hit,
@@ -275,6 +287,7 @@ def evaluate(
             "actual_tier": actual,
             "routed_ok": routed_ok,
             "fan_out": fan_out,
+            "trimmed": trimmed,
             "route_ms": round(route_ms, 1),
             "answer_ms": round(answer_ms, 1),
         }
@@ -315,6 +328,11 @@ def summarize(records: list[Record]) -> dict[str, Any]:
     # Fan-out on turns that actually ran the planner.
     fan = [r.fan_out for r in ok if r.actual_tier == "complex"]
     summary["complex_fan_out"] = _round_stats(metrics.summarize([float(v) for v in fan]))
+    # How often the budget actually bound, and how much coverage it cost when it did.
+    # A run of all-zeros says the ceiling is generous enough to be free.
+    cut = [r.trimmed for r in ok if r.actual_tier == "complex"]
+    summary["complex_trimmed_queries"] = sum(1 for v in cut if v)
+    summary["complex_trimmed_subtasks"] = sum(cut)
     # Latency, split by the tier that actually ran.
     summary["route_ms"] = _round_stats(metrics.summarize([r.route_ms for r in ok]))
     for tier in TIERS:

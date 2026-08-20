@@ -122,6 +122,39 @@ def test_synthesizer_stream_concatenates_to_the_synthesized_answer() -> None:
     assert streamed == synth.synthesize(plan, results).answer == "combined answer"
 
 
+# --- a trimmed plan is declared, not hidden ---------------------------------------
+
+
+def _trimmed_plan() -> Plan:
+    """A fan-out whose planner dropped 3 more subtasks to fit its node budget."""
+    whole = _fanout_plan()
+    return Plan(whole.run_id, whole.question, whole.nodes, trimmed=3)
+
+
+def test_synthesize_declares_the_subtasks_the_budget_dropped() -> None:
+    plan = _trimmed_plan()
+    results = {"n1": CapabilityResult(summary="A"), "n2": CapabilityResult(summary="B")}
+    answer = Synthesizer(FakeLLM("combined answer")).synthesize(plan, results).answer
+    assert answer.startswith("combined answer")
+    assert "2 of the 5 subtasks" in answer
+
+
+def test_stream_declares_it_too_and_needs_no_grounding_gate_to_do_so() -> None:
+    plan = _trimmed_plan()
+    results = {"n1": CapabilityResult(summary="A"), "n2": CapabilityResult(summary="B")}
+    # No ``grounding=`` wired: the shortfall is a fact about scope, not groundedness.
+    streamed = "".join(Synthesizer(FakeLLM("combined answer")).stream(plan, results))
+    assert "2 of the 5 subtasks" in streamed
+
+
+def test_a_whole_plan_says_nothing_about_coverage() -> None:
+    plan = _fanout_plan()  # trimmed == 0
+    results = {"n1": CapabilityResult(summary="A"), "n2": CapabilityResult(summary="B")}
+    synth = Synthesizer(FakeLLM("combined answer"))
+    assert synth.synthesize(plan, results).answer == "combined answer"
+    assert "".join(synth.stream(plan, results)) == "combined answer"
+
+
 # --- Option C: Supervisor + Worker ------------------------------------------------
 
 

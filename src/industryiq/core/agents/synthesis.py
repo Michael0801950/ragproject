@@ -17,6 +17,13 @@ uncheckable for the gate.
 the chat turn), over the same prompt. The difference matters to grounding: only the
 non-streamed path can still *replace* an ungrounded answer, so it abstains where
 :meth:`stream` -- whose tokens are already gone -- can only append a caveat.
+
+Both paths also declare a *trimmed* plan (:attr:`Plan.trimmed`). Composition is where
+the shortfall becomes invisible: an answer written from 8 of 12 subtasks reads exactly
+as complete as one written from all 12, since nothing in the prose knows the other 4
+were ever asked for. Saying so is the same discipline the grounding gate applies to
+unsupported claims -- state what the answer does not cover, rather than let fluency
+imply coverage it does not have.
 """
 
 from __future__ import annotations
@@ -41,6 +48,23 @@ from industryiq.core.spotlighting import UNTRUSTED_PREAMBLE, spotlight, spotligh
 PROMPT_VERSION = "synthesis-v2"
 
 _EMPTY = "No results were produced for this request."
+
+
+def coverage_caveat(plan: Plan) -> str:
+    """A suffix note declaring the subtasks the node budget dropped from ``plan``.
+
+    Deterministic and appended after the fact, like
+    :func:`~industryiq.core.grounding.citation_caveat`, rather than asked of the model
+    in the prompt: a disclosure the model can decline to make is not a disclosure. It
+    ends with what the reader can actually do about it, because the missing coverage
+    is recoverable -- ask again, narrower.
+    """
+    asked = len(plan.nodes) + plan.trimmed
+    return (
+        f"\n\n_Note: this answers {len(plan.nodes)} of the {asked} subtasks the question "
+        f"was broken into; the rest were dropped to keep the plan within its node "
+        f"budget. Ask about them separately for full coverage._"
+    )
 
 
 def collect_results(plan: Plan, blackboard: Blackboard) -> dict[str, CapabilityResult]:
@@ -119,6 +143,8 @@ class Synthesizer:
             # Not streamed, so an ungrounded answer can still be withheld -- this is
             # the one answer path where the gate's abstention works as designed.
             answer = self._gate(plan.question, answer, merged)
+            if plan.trimmed:
+                answer += coverage_caveat(plan)
         return RunResult(
             run_id=plan.run_id,
             question=plan.question,
@@ -150,6 +176,10 @@ class Synthesizer:
             invalid = verify_citations(answer, hits_from_sources(merged))
             if invalid:
                 yield citation_caveat(invalid)
+        # Unconditional: a trimmed plan is a fact about scope, not about grounding, so
+        # it is disclosed whether or not a gate is wired.
+        if plan.trimmed:
+            yield coverage_caveat(plan)
 
     def _prepare(
         self, plan: Plan, results: Mapping[str, CapabilityResult]

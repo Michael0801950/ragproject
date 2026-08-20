@@ -123,18 +123,22 @@ def _verdict(correctness: int, groundedness: int, citation: int) -> JudgeVerdict
 
 
 def _golden_records() -> list[bench.Record]:
-    """A frozen mix: right/wrong routing across all three tiers, two judged answers."""
+    """A frozen mix: right/wrong routing across all three tiers, two judged answers.
+
+    The field after ``fan_out`` is ``trimmed`` -- how many subtasks the node budget
+    dropped. q4 is the one plan the budget bound on, by 2.
+    """
     return [
-        bench.Record("q1", "simple", "simple", True, 0, 10.0, 100.0, None, None, None),
+        bench.Record("q1", "simple", "simple", True, 0, 0, 10.0, 100.0, None, None, None),
         bench.Record(
-            "q2", "retrieve", "retrieve", True, 0, 12.0, 200.0, True, _verdict(5, 4, 4), None
+            "q2", "retrieve", "retrieve", True, 0, 0, 12.0, 200.0, True, _verdict(5, 4, 4), None
         ),
         bench.Record(
-            "q3", "retrieve", "complex", False, 3, 11.0, 900.0, False, _verdict(2, 3, 2), None
+            "q3", "retrieve", "complex", False, 3, 0, 11.0, 900.0, False, _verdict(2, 3, 2), None
         ),
-        bench.Record("q4", "complex", "complex", True, 4, 13.0, 1100.0, None, None, None),
-        bench.Record("q5", "complex", "retrieve", False, 0, 9.0, 210.0, None, None, None),
-        bench.Record("q6", "complex", "", False, 0, 0.0, 0.0, None, None, "boom"),
+        bench.Record("q4", "complex", "complex", True, 4, 2, 13.0, 1100.0, None, None, None),
+        bench.Record("q5", "complex", "retrieve", False, 0, 0, 9.0, 210.0, None, None, None),
+        bench.Record("q6", "complex", "", False, 0, 0, 0.0, 0.0, None, None, "boom"),
     ]
 
 
@@ -147,6 +151,10 @@ def test_summarize_matches_the_golden_fixture() -> None:
     # complex expected on q4/q5 (q6 errored and is excluded); 1 of 2 landed.
     assert summary["complex_recall"] == 0.5
     assert summary["per_expected_tier"]["retrieve"] == {"n": 2, "accuracy": 0.5}
+    # q3 and q4 landed on complex; only q4's plan was trimmed, by 2 subtasks. This is
+    # what says whether AGENT_MAX_PLAN_NODES is binding, and at what cost in coverage.
+    assert summary["complex_trimmed_queries"] == 1
+    assert summary["complex_trimmed_subtasks"] == 2
 
 
 def test_summarize_promotes_all_three_judge_axes() -> None:

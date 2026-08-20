@@ -1,9 +1,27 @@
 """Tests for the LLM planner: JSON parsing, validation, budget, and safe fallback."""
 
 import json
+from collections.abc import Iterator
 
 from industryiq.core.agents.planner import DEFAULT_MAX_NODES, LlmPlanner
 from industryiq.core.generation import FakeLLM
+
+
+class ScriptedLLM:
+    """An LLM that answers each call from a queue -- so a test can drive the planner's
+    first pass and its regroup retry differently, and inspect both prompts."""
+
+    def __init__(self, *responses: str) -> None:
+        self._responses = list(responses)
+        self.prompts: list[str] = []
+
+    def generate(self, prompt: str) -> str:
+        self.prompts.append(prompt)
+        return self._responses[min(len(self.prompts) - 1, len(self._responses) - 1)]
+
+    def stream(self, prompt: str) -> Iterator[str]:
+        yield self.generate(prompt)
+
 
 CAPS = {"industry_analysis": "analyse one industry from the report corpus"}
 
@@ -77,10 +95,13 @@ def test_planner_states_the_node_budget_in_its_prompt() -> None:
 
 
 def test_planner_trims_an_over_budget_plan_instead_of_rejecting_it() -> None:
+    # FakeLLM repeats one response, so the regroup retry comes back just as wide --
+    # the case where trimming is the only remaining option.
     raw = _plan_json(*(_node(f"n{i}") for i in range(1, 6)))
     plan = LlmPlanner(FakeLLM(raw), max_nodes=3).plan("r", "q", CAPS)
     # Trimmed, not collapsed to the one-node fallback -- 3 of 5 subtasks still run.
     assert [node.node_id for node in plan.nodes] == ["n1", "n2", "n3"]
+    assert plan.trimmed == 2  # and the shortfall is recorded, not swallowed
 
 
 def test_trimming_keeps_the_plan_dependency_closed() -> None:
@@ -109,3 +130,52 @@ def test_planner_clamps_a_nonsensical_budget_to_one_node() -> None:
     raw = _plan_json(_node("n1"), _node("n2"))
     plan = LlmPlanner(FakeLLM(raw), max_nodes=0).plan("r", "q", CAPS)
     assert len(plan.nodes) == 1
+
+
+def test_planner_asks_the_model_to_regroup_an_over_budget_plan() -> None:
+    wide = _plan_json(*(_node(f"n{i}") for i in range(1, 6)))
+    grouped = _plan_json(_node("g1"), _node("g2"))
+    llm = ScriptedLLM(wide, grouped)
+    plan = LlmPlanner(llm, max_nodes=3).plan("r", "q", CAPS)
+    # The regrouped plan is used whole -- nothing was dropped, so nothing to disclose.
+    assert [node.node_id for node in plan.nodes] == ["g1", "g2"]
+    assert plan.trimmed == 0
+    assert len(llm.prompts) == 2
+    assert "previous plan had 5 subtasks, over the ceiling of 3" in llm.prompts[1]
+
+
+def test_a_regroup_that_only_narrows_the_plan_still_beats_the_original() -> None:
+    # Still over a budget of 2, but 3 nodes drop one subtask at the trim where 5
+    # would have dropped three.
+    llm = ScriptedLLM(
+        _plan_json(*(_node(f"n{i}") for i in range(1, 6))),
+        _plan_json(_node("g1"), _node("g2"), _node("g3")),
+    )
+    plan = LlmPlanner(llm, max_nodes=2).plan("r", "q", CAPS)
+    assert [node.node_id for node in plan.nodes] == ["g1", "g2"]
+    assert plan.trimmed == 1
+
+
+def test_an_unparseable_regroup_keeps_the_plan_already_in_hand() -> None:
+    llm = ScriptedLLM(_plan_json(*(_node(f"n{i}") for i in range(1, 5))), "sorry, no JSON")
+    plan = LlmPlanner(llm, max_nodes=2).plan("r", "q", CAPS)
+    # Trimmed from the good first plan -- NOT collapsed to the single-node fallback.
+    assert [node.node_id for node in plan.nodes] == ["n1", "n2"]
+    assert plan.trimmed == 2
+
+
+def test_a_wider_regroup_is_discarded() -> None:
+    llm = ScriptedLLM(
+        _plan_json(_node("n1"), _node("n2"), _node("n3")),
+        _plan_json(*(_node(f"w{i}") for i in range(1, 7))),
+    )
+    plan = LlmPlanner(llm, max_nodes=2).plan("r", "q", CAPS)
+    assert [node.node_id for node in plan.nodes] == ["n1", "n2"]
+
+
+def test_an_under_budget_plan_never_pays_for_a_retry() -> None:
+    llm = ScriptedLLM(_plan_json(_node("n1"), _node("n2")))
+    plan = LlmPlanner(llm, max_nodes=8).plan("r", "q", CAPS)
+    assert len(llm.prompts) == 1  # one call, and no correction in it
+    assert "previous plan" not in llm.prompts[0]
+    assert plan.trimmed == 0

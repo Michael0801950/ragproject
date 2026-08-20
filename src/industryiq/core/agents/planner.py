@@ -9,9 +9,17 @@ decomposition, so the prompt explicitly asks it to fan out per distinct entity.
 
 Fan-out is also what a run *costs*: every node is one more LLM call at least, more
 pressure on the provider rate limit, and more text in the synthesis prompt. So the
-width is budgeted -- ``max_nodes`` is both stated in the prompt (so the model groups
-rather than sprawls) and enforced on the parsed plan, because a prompt is a request,
-not a guarantee.
+width is budgeted -- ``max_nodes`` is stated in the prompt, and enforced on the parsed
+plan because a prompt is a request, not a guarantee.
+
+Enforcement is two-stage, and the order is the point. An over-budget plan is first
+sent *back to the model* to regroup within the ceiling: merging two subtasks means
+deciding which entities matter least to the question and how to fold them together,
+which is a judgment about meaning, and ``inputs`` is an opaque dict only the chosen
+capability understands -- so no merge rule here could do it without breaking the
+:class:`Planner` contract of routing on descriptions alone. Only if that retry fails
+do we trim, which drops subtasks outright and costs real coverage. The count of what
+was dropped rides out on :attr:`Plan.trimmed` so the answer can say so.
 """
 
 from __future__ import annotations
@@ -26,7 +34,7 @@ from industryiq.core.agents.ports import Planner
 from industryiq.core.generation import LLM
 
 # Bump when _PROMPT changes; the planner's wording drives fan-out width.
-PROMPT_VERSION = "planner-v2"
+PROMPT_VERSION = "planner-v3"
 
 # Default ceiling on plan width. Raise it high to effectively lift the cap; it is
 # clamped to >= 1, because a plan with no nodes has nothing to answer from.
@@ -50,8 +58,19 @@ Return ONLY a JSON object of this exact shape (no prose, no code fence):
 - depends_on: list of node_ids that must finish before this one (usually []).
 - inputs: the argument dict the chosen capability expects.
 
-Request: {question}
+{correction}Request: {question}
 JSON:"""
+
+
+# Sent only on the retry, in place of the empty ``correction`` slot. It says *regroup*
+# rather than *cut*, because the alternative it exists to avoid is us cutting: a model
+# that drops the surplus itself has bought us nothing the trim would not have done.
+_CORRECTION = (
+    "Your previous plan had {emitted} subtasks, over the ceiling of {max_nodes}. Redo it "
+    "within the ceiling: keep a separate subtask for whatever is most central to the "
+    "request, and group the rest together into shared subtasks. Do not drop any of it."
+    "\n\n"
+)
 
 
 class LlmPlanner(Planner):
@@ -64,19 +83,51 @@ class LlmPlanner(Planner):
     def plan(self, run_id: str, question: str, capabilities: Mapping[str, str]) -> Plan:
         if not capabilities:
             raise ValueError("cannot plan with no capabilities")
-        prompt = _PROMPT.format(
-            capabilities="\n".join(f"- {name}: {desc}" for name, desc in capabilities.items()),
-            max_nodes=self._max_nodes,
-            question=question,
-        )
-        nodes = _parse_nodes(self._llm.generate(prompt), capabilities)
+        catalog = "\n".join(f"- {name}: {desc}" for name, desc in capabilities.items())
+        nodes = _parse_nodes(self._llm.generate(self._prompt(catalog, question)), capabilities)
         if nodes is None:
             nodes = _fallback_nodes(question, capabilities)
+        if len(nodes) > self._max_nodes:
+            nodes = self._regrouped(catalog, question, capabilities, nodes)
+        kept = _trim_to_budget(nodes, self._max_nodes)
         return Plan(
             run_id=run_id,
             question=question,
-            nodes=tuple(_trim_to_budget(nodes, self._max_nodes)),
+            nodes=tuple(kept),
+            trimmed=len(nodes) - len(kept),
         )
+
+    def _prompt(self, catalog: str, question: str, correction: str = "") -> str:
+        return _PROMPT.format(
+            capabilities=catalog,
+            max_nodes=self._max_nodes,
+            correction=correction,
+            question=question,
+        )
+
+    def _regrouped(
+        self,
+        catalog: str,
+        question: str,
+        capabilities: Mapping[str, str],
+        over: list[PlanNode],
+    ) -> list[PlanNode]:
+        """Re-ask for an over-budget plan, grouped to fit; keep whichever is narrower.
+
+        One retry, never a loop: a model that ignored the ceiling twice will ignore it
+        a third time, and each attempt is a real call. The retry's output has to *earn*
+        its place by being narrower than what we already hold -- a shorter plan drops
+        fewer subtasks at the trim, even if it is still over budget. Anything else
+        (unparseable, or somehow wider) leaves ``over`` standing, so a failed retry
+        costs one call and never the plan in hand.
+        """
+        correction = _CORRECTION.format(emitted=len(over), max_nodes=self._max_nodes)
+        regrouped = _parse_nodes(
+            self._llm.generate(self._prompt(catalog, question, correction)), capabilities
+        )
+        if regrouped is None or len(regrouped) >= len(over):
+            return over
+        return regrouped
 
 
 def _fallback_nodes(question: str, capabilities: Mapping[str, str]) -> list[PlanNode]:
