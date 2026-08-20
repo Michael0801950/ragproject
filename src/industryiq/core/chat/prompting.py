@@ -18,14 +18,30 @@ from industryiq.core.vectorstore import Hit
 PROMPT_VERSION = "chat-v2"
 
 
-def build_route_prompt(history: list[Turn], question: str, kb_description: str) -> str:
+def build_route_prompt(
+    history: list[Turn], question: str, kb_description: str, external_tool: str = ""
+) -> str:
     """Prompt that classifies a question into the three answer tiers.
 
     ``kb_description`` tells the model what the knowledge base contains, so it can
-    judge scope instead of guessing blind. The reply is one word:
-    ``NONE`` / ``SIMPLE`` / ``COMPLEX``.
+    judge scope instead of guessing blind. ``external_tool`` names a capability that
+    can reach information the corpus does not hold (today: web search) -- when one is
+    wired, a question needing current or external facts is COMPLEX, because only the
+    planner tier can dispatch that tool. When it is empty the cue is omitted entirely:
+    routing a question to a tool the registry does not have would strand it on a tier
+    that cannot answer it any better than a plain lookup.
+
+    The reply is one word: ``NONE`` / ``SIMPLE`` / ``COMPLEX``.
     """
     history_block = f"Conversation so far:\n{format_history(history)}\n\n" if history else ""
+    external_cue = (
+        f"\n- COMPLEX also covers anything needing CURRENT or EXTERNAL information the "
+        f"knowledge base does not hold -- recent news, post-cutoff figures, or entities "
+        f"outside it -- because the {external_tool} capability is only reachable from this "
+        f"tier."
+        if external_tool
+        else ""
+    )
     return (
         f"The knowledge base contains {kb_description}. Classify how to answer the "
         "question, replying with ONE word:\n"
@@ -33,7 +49,8 @@ def build_route_prompt(history: list[Turn], question: str, kb_description: str) 
         "-- no lookup needed.\n"
         "- SIMPLE: one focused question answerable by a single knowledge-base lookup.\n"
         "- COMPLEX: needs several lookups, a comparison across multiple industries or "
-        "entities, or multi-step reasoning.\n\n"
+        "entities, or multi-step reasoning."
+        f"{external_cue}\n\n"
         f"{history_block}"
         f"Question: {question}\n\n"
         "Classification (NONE/SIMPLE/COMPLEX):"

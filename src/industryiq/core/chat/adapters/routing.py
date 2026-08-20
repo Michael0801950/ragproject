@@ -26,14 +26,25 @@ class LlmRouter(TurnRouter):
     ``kb_description`` is a short, human description of what the knowledge base
     holds (e.g. "industry analysis reports"). It is injected into the prompt so
     the model judges scope against the real corpus rather than guessing blind.
+
+    ``external_tool`` names a capability that can reach information the corpus does
+    not hold -- today ``web_search``. The router only knows about the corpus, so
+    without this a question about last week's news reads as "one focused lookup",
+    routes SIMPLE, and retrieves against a library that cannot answer it. Naming the
+    tool sends those turns to the planner tier, which is the only tier that can
+    dispatch it. Leave it empty when the capability is not registered (the registry
+    only adds ``web_search`` when an Anthropic key is present) -- routing to a tool
+    that does not exist just trades a bad answer for a slower one. The
+    :class:`TurnRouter` port is unchanged; this is construction-time knowledge.
     """
 
-    def __init__(self, llm: LLM, kb_description: str) -> None:
+    def __init__(self, llm: LLM, kb_description: str, external_tool: str = "") -> None:
         self._llm = llm
         self._kb_description = kb_description
+        self._external_tool = external_tool
 
     def route(self, history: list[Turn], question: str) -> RouteDecision:
-        prompt = build_route_prompt(history, question, self._kb_description)
+        prompt = build_route_prompt(history, question, self._kb_description, self._external_tool)
         verdict = self._llm.generate(prompt).strip().lower()
         if verdict.startswith("complex"):
             return RouteDecision(should_retrieve=True, needs_planning=True)

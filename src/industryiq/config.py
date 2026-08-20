@@ -180,6 +180,12 @@ class Settings:
     # is read from ANTHROPIC_API_KEY; when None the SDK cannot authenticate.
     anthropic_api_key: str | None = None
     anthropic_llm_model_id: str = "claude-sonnet-4-6"
+    # Output ceiling per response, for both providers. The model is not told the cap
+    # exists, so an answer that runs past it is truncated rather than wrapped up --
+    # keep these generous. Streaming gets the larger one because a non-streamed
+    # request sized for a very long answer risks an SDK HTTP timeout.
+    llm_max_tokens: int = 16_000
+    llm_stream_max_tokens: int = 64_000
 
     # Browser origins allowed to call the API (CORS). The Vite dev server default.
     cors_origins: tuple[str, ...] = ("http://localhost:5173",)
@@ -318,6 +324,8 @@ def get_settings() -> Settings:
         bedrock_embed_model_id=os.getenv("BEDROCK_EMBED_MODEL_ID", "amazon.titan-embed-text-v2:0"),
         anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),
         anthropic_llm_model_id=os.getenv("ANTHROPIC_LLM_MODEL_ID", "claude-sonnet-4-6"),
+        llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "16000")),
+        llm_stream_max_tokens=int(os.getenv("LLM_STREAM_MAX_TOKENS", "64000")),
         cors_origins=cors_origins,
         jwt_secret=os.getenv("JWT_SECRET", "dev-insecure-secret-change-me-in-production"),
         jwt_algorithm=os.getenv("JWT_ALGORITHM", "HS256"),

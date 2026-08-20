@@ -141,7 +141,13 @@ def build_components(
             max_searches=max_web_searches,
         )
     return Components(
-        router=LlmRouter(llm, settings.chat_kb_description),
+        # Same web-awareness the app wires, so routing accuracy here reflects
+        # production rather than a router blind to half the tool set (P1-10).
+        router=LlmRouter(
+            llm,
+            settings.chat_kb_description,
+            "web_search" if "web_search" in registry else "",
+        ),
         planner=LlmPlanner(llm),
         registry=registry,
         executor=LocalExecutor(

@@ -104,7 +104,10 @@ def _build_ai_providers(settings: Settings) -> tuple[Embedder, GenerativeLLM]:
             model_id=settings.bedrock_embed_model_id, region=settings.aws_region
         )
         llm: GenerativeLLM = BedrockLLM(
-            model_id=settings.bedrock_llm_model_id, region=settings.aws_region
+            model_id=settings.bedrock_llm_model_id,
+            region=settings.aws_region,
+            max_tokens=settings.llm_max_tokens,
+            stream_max_tokens=settings.llm_stream_max_tokens,
         )
         return embedder, llm
     if settings.provider == "anthropic":
@@ -114,6 +117,8 @@ def _build_ai_providers(settings: Settings) -> tuple[Embedder, GenerativeLLM]:
         return LocalEmbedder(), AnthropicLLM(
             model_id=settings.anthropic_llm_model_id,
             api_key=settings.anthropic_api_key,
+            max_tokens=settings.llm_max_tokens,
+            stream_max_tokens=settings.llm_stream_max_tokens,
         )
     return FakeEmbedder(), FakeLLM()
 
@@ -543,8 +548,13 @@ def get_chat_service() -> ChatService:
     """Return the process-wide chat service (built once, then cached)."""
     settings = get_settings()
     _embedder, llm = _build_ai_providers(settings)
+    # Tell the router about web search only when the registry actually has it (it is
+    # registered only with an Anthropic key), so a "what happened last week" turn is
+    # escalated to the tier that can dispatch it -- and is not escalated to a tier
+    # that would just run the same corpus lookup, more slowly.
+    external_tool = "web_search" if "web_search" in get_capability_registry() else ""
     router: TurnRouter = (
-        LlmRouter(llm, settings.chat_kb_description)
+        LlmRouter(llm, settings.chat_kb_description, external_tool)
         if settings.chat_router == "llm"
         else AlwaysRetrieveRouter()
     )
