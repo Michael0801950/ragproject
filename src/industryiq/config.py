@@ -74,6 +74,12 @@ class Settings:
     agent_run_timeout_s: float = 30.0
     agent_worker_batch: int = 4
     agent_capability_k: int = 6
+    # Hard ceiling on how many subtasks one plan may contain. Stated in the planner
+    # prompt *and* enforced on the parsed plan (an over-budget plan is trimmed to a
+    # dependency-closed prefix, not rejected, so most of the decomposition survives).
+    # Each node costs at least one more LLM call, so this one dial bounds a run's cost,
+    # its rate-limit pressure, and how big the synthesis prompt grows.
+    agent_max_plan_nodes: int = 8
     # Max Anthropic server-side web searches per web_search capability call. The
     # web_search tool is registered only when an ANTHROPIC_API_KEY is available.
     agent_web_search_max_uses: int = 5
@@ -299,6 +305,7 @@ def get_settings() -> Settings:
         agent_run_timeout_s=float(os.getenv("AGENT_RUN_TIMEOUT_S", "30")),
         agent_worker_batch=int(os.getenv("AGENT_WORKER_BATCH", "4")),
         agent_capability_k=int(os.getenv("AGENT_CAPABILITY_K", "6")),
+        agent_max_plan_nodes=int(os.getenv("AGENT_MAX_PLAN_NODES", "8")),
         agent_web_search_max_uses=int(os.getenv("AGENT_WEB_SEARCH_MAX_USES", "5")),
         agent_failure_mode=os.getenv("AGENT_FAILURE_MODE", "off"),
         chat_agent_executor=os.getenv("CHAT_AGENT_EXECUTOR", "local"),

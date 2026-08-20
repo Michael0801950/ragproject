@@ -295,9 +295,14 @@ def get_capability_registry() -> dict[str, Capability]:
 
 @lru_cache(maxsize=1)
 def get_planner() -> Planner:
-    """Return the process-wide LLM planner (built once, then cached)."""
-    _embedder, llm = _build_ai_providers(get_settings())
-    return LlmPlanner(llm)
+    """Return the process-wide LLM planner (built once, then cached).
+
+    ``AGENT_MAX_PLAN_NODES`` bounds how wide a plan may fan out -- the width dial on
+    a complex turn's cost and rate-limit pressure (P1-5).
+    """
+    settings = get_settings()
+    _embedder, llm = _build_ai_providers(settings)
+    return LlmPlanner(llm, max_nodes=settings.agent_max_plan_nodes)
 
 
 @lru_cache(maxsize=1)

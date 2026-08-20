@@ -91,6 +91,8 @@ def test_get_pipeline_uses_bedrock_when_provider_is_bedrock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Stub the Bedrock classes so no AWS clients are constructed.
+    recorded: dict[str, int] = {}
+
     class FakeBedrockEmbedder:
         def __init__(self, model_id: str, region: str) -> None: ...
 
@@ -99,7 +101,15 @@ def test_get_pipeline_uses_bedrock_when_provider_is_bedrock(
             return 1024
 
     class FakeBedrockLLM:
-        def __init__(self, model_id: str, region: str) -> None: ...
+        def __init__(
+            self,
+            model_id: str,
+            region: str,
+            max_tokens: int,
+            stream_max_tokens: int,
+        ) -> None:
+            recorded["max_tokens"] = max_tokens
+            recorded["stream_max_tokens"] = stream_max_tokens
 
         def generate(self, prompt: str) -> str:
             return "real-ish"
@@ -110,6 +120,7 @@ def test_get_pipeline_uses_bedrock_when_provider_is_bedrock(
     monkeypatch.setattr("industryiq.core.bedrock.BedrockLLM", FakeBedrockLLM)
     get_pipeline.cache_clear()
     assert isinstance(get_pipeline(), RagPipeline)
+    assert recorded == {"max_tokens": 16_000, "stream_max_tokens": 64_000}
     get_pipeline.cache_clear()
 
 
@@ -117,13 +128,23 @@ def test_get_pipeline_uses_anthropic_when_provider_is_anthropic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Stub the local provider classes so no model download / API client happens.
+    recorded: dict[str, int] = {}
+
     class FakeLocalEmbedder:
         @property
         def dim(self) -> int:
             return 384
 
     class FakeAnthropicLLM:
-        def __init__(self, model_id: str, api_key: str | None) -> None: ...
+        def __init__(
+            self,
+            model_id: str,
+            api_key: str | None,
+            max_tokens: int,
+            stream_max_tokens: int,
+        ) -> None:
+            recorded["max_tokens"] = max_tokens
+            recorded["stream_max_tokens"] = stream_max_tokens
 
         def generate(self, prompt: str) -> str:
             return "local-ish"
@@ -134,6 +155,7 @@ def test_get_pipeline_uses_anthropic_when_provider_is_anthropic(
     monkeypatch.setattr("industryiq.core.local_embeddings.LocalEmbedder", FakeLocalEmbedder)
     get_pipeline.cache_clear()
     assert isinstance(get_pipeline(), RagPipeline)
+    assert recorded == {"max_tokens": 16_000, "stream_max_tokens": 64_000}
     get_pipeline.cache_clear()
 
 

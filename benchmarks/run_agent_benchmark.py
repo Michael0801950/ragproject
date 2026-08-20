@@ -148,7 +148,9 @@ def build_components(
             settings.chat_kb_description,
             "web_search" if "web_search" in registry else "",
         ),
-        planner=LlmPlanner(llm),
+        # Same node budget the app enforces, so measured fan-out is the fan-out
+        # production actually runs (P1-5).
+        planner=LlmPlanner(llm, max_nodes=settings.agent_max_plan_nodes),
         registry=registry,
         executor=LocalExecutor(
             registry,

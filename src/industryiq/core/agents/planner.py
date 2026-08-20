@@ -6,6 +6,12 @@ what inputs, what it depends on). We let the LLM produce it as JSON and validate
 result hard -- an unparseable, unknown-capability, or cyclic plan falls back to a
 single node, so a run never hard-fails on the planner. Opus 4.8 under-reaches on
 decomposition, so the prompt explicitly asks it to fan out per distinct entity.
+
+Fan-out is also what a run *costs*: every node is one more LLM call at least, more
+pressure on the provider rate limit, and more text in the synthesis prompt. So the
+width is budgeted -- ``max_nodes`` is both stated in the prompt (so the model groups
+rather than sprawls) and enforced on the parsed plan, because a prompt is a request,
+not a guarantee.
 """
 
 from __future__ import annotations
@@ -20,13 +26,19 @@ from industryiq.core.agents.ports import Planner
 from industryiq.core.generation import LLM
 
 # Bump when _PROMPT changes; the planner's wording drives fan-out width.
-PROMPT_VERSION = "planner-v1"
+PROMPT_VERSION = "planner-v2"
+
+# Default ceiling on plan width. Raise it high to effectively lift the cap; it is
+# clamped to >= 1, because a plan with no nodes has nothing to answer from.
+DEFAULT_MAX_NODES = 8
 
 _PROMPT = """You are a planning agent. Break the user's request into subtasks, each \
 dispatched to exactly one capability below. FAN OUT into parallel subtasks -- one per \
 distinct entity/industry/company the request names -- because running them in parallel \
 is the whole point; only add a `depends_on` edge when a subtask truly needs another's \
-result first.
+result first. Emit AT MOST {max_nodes} subtasks: if the request names more \
+entities than that, group the least central ones into a single subtask rather \
+than going over budget.
 
 Capabilities:
 {capabilities}
@@ -45,20 +57,26 @@ JSON:"""
 class LlmPlanner(Planner):
     """Ask the LLM for a plan; validate it; fall back to a single node on any doubt."""
 
-    def __init__(self, llm: LLM) -> None:
+    def __init__(self, llm: LLM, *, max_nodes: int = DEFAULT_MAX_NODES) -> None:
         self._llm = llm
+        self._max_nodes = max(1, max_nodes)
 
     def plan(self, run_id: str, question: str, capabilities: Mapping[str, str]) -> Plan:
         if not capabilities:
             raise ValueError("cannot plan with no capabilities")
         prompt = _PROMPT.format(
             capabilities="\n".join(f"- {name}: {desc}" for name, desc in capabilities.items()),
+            max_nodes=self._max_nodes,
             question=question,
         )
         nodes = _parse_nodes(self._llm.generate(prompt), capabilities)
         if nodes is None:
             nodes = _fallback_nodes(question, capabilities)
-        return Plan(run_id=run_id, question=question, nodes=tuple(nodes))
+        return Plan(
+            run_id=run_id,
+            question=question,
+            nodes=tuple(_trim_to_budget(nodes, self._max_nodes)),
+        )
 
 
 def _fallback_nodes(question: str, capabilities: Mapping[str, str]) -> list[PlanNode]:
@@ -112,9 +130,29 @@ def _parse_nodes(raw: str, capabilities: Mapping[str, str]) -> list[PlanNode] | 
     return nodes
 
 
-def _is_schedulable(nodes: list[PlanNode]) -> bool:
-    """True if the DAG can be fully ordered -- i.e. it has no cycle."""
+def _trim_to_budget(nodes: list[PlanNode], max_nodes: int) -> list[PlanNode]:
+    """Trim an over-budget plan down to ``max_nodes`` nodes that still schedule.
+
+    Trimming rather than rejecting keeps most of the decomposition: a 12-node plan
+    under a budget of 8 still answers 8 subtasks, where rejecting it would collapse
+    to the one-node fallback. What is kept is a *prefix of the schedule order*, and
+    that is what makes the result dependency-closed: a kept node's dependencies all
+    sort ahead of it, so they are kept too and no dangling ``depends_on`` edge can
+    survive. An under-budget plan is returned untouched, in the planner's own order.
+    """
+    if len(nodes) <= max_nodes:
+        return nodes
+    return _schedule_order(nodes)[:max_nodes]
+
+
+def _schedule_order(nodes: list[PlanNode]) -> list[PlanNode]:
+    """Order ``nodes`` so every dependency precedes its dependents (Kahn, by layer).
+
+    A node inside a cycle never becomes ready, so it is simply absent from the
+    result -- which is what :func:`_is_schedulable` reads as "this plan has a cycle".
+    """
     done: set[str] = set()
+    ordered: list[PlanNode] = []
     remaining = list(nodes)
     progressed = True
     while remaining and progressed:
@@ -123,11 +161,17 @@ def _is_schedulable(nodes: list[PlanNode]) -> bool:
         for node in remaining:
             if all(dep in done for dep in node.depends_on):
                 done.add(node.node_id)
+                ordered.append(node)
                 progressed = True
             else:
                 still.append(node)
         remaining = still
-    return not remaining
+    return ordered
+
+
+def _is_schedulable(nodes: list[PlanNode]) -> bool:
+    """True if the DAG can be fully ordered -- i.e. it has no cycle."""
+    return len(_schedule_order(nodes)) == len(nodes)
 
 
 def _extract_json(text: str) -> Any:
