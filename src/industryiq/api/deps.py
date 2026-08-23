@@ -13,6 +13,7 @@ Tests override ``get_pipeline`` / ``get_chat_service`` via FastAPI's
 """
 
 from functools import lru_cache
+from math import ceil
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Depends, HTTPException, status
@@ -67,6 +68,7 @@ from industryiq.core.ingestion.adapters.store_memory import InMemoryIngestStateS
 from industryiq.core.ingestion.adapters.store_pg import PgIngestStateStore
 from industryiq.core.pgvectorstore import PgVectorStore
 from industryiq.core.pipeline import RagPipeline
+from industryiq.core.ratelimit import RateLimiter, RateLimitObserver
 from industryiq.core.retrieval import (
     ContextExpander,
     FixedStrategyRouter,
@@ -96,6 +98,12 @@ def _build_ai_providers(settings: Settings) -> tuple[Embedder, GenerativeLLM]:
     pipeline and rewriter use the generate half, chat uses the streaming half.
     Provider imports are deferred so each provider's heavy/optional dependencies
     load only when that provider is selected.
+
+    Whatever is built is then wrapped in the shared rate limiter (when one is
+    configured). This is the single chokepoint through which every provider call in
+    the app is constructed, so metering here reaches the planner, the synthesizer,
+    the router, the rewriter and the grounding judge alike -- and reaches a caller
+    added tomorrow without anyone remembering to wire it.
     """
     if settings.provider == "bedrock":
         from industryiq.core.bedrock import BedrockEmbedder, BedrockLLM
@@ -109,18 +117,85 @@ def _build_ai_providers(settings: Settings) -> tuple[Embedder, GenerativeLLM]:
             max_tokens=settings.llm_max_tokens,
             stream_max_tokens=settings.llm_stream_max_tokens,
         )
-        return embedder, llm
+        return embedder, _metered(llm, settings)
     if settings.provider == "anthropic":
         from industryiq.core.anthropic_llm import AnthropicLLM
         from industryiq.core.local_embeddings import LocalEmbedder
 
-        return LocalEmbedder(), AnthropicLLM(
-            model_id=settings.anthropic_llm_model_id,
-            api_key=settings.anthropic_api_key,
-            max_tokens=settings.llm_max_tokens,
-            stream_max_tokens=settings.llm_stream_max_tokens,
+        return LocalEmbedder(), _metered(
+            AnthropicLLM(
+                model_id=settings.anthropic_llm_model_id,
+                api_key=settings.anthropic_api_key,
+                max_tokens=settings.llm_max_tokens,
+                stream_max_tokens=settings.llm_stream_max_tokens,
+                observer=get_rate_limit_observer(),
+            ),
+            settings,
         )
     return FakeEmbedder(), FakeLLM()
+
+
+def reset_caches() -> None:
+    """Clear every cached factory. For tests that change env or swap providers.
+
+    The factories are ``lru_cache``d singletons, so a test that sets ``RAG_PROVIDER``
+    or monkeypatches a provider class gets the *previous* test's object unless the
+    cache is dropped first. Enumerating them here rather than in each test file is
+    what stops the list going stale: a new ``@lru_cache`` factory is added in one
+    place, and every test that resets picks it up automatically.
+    """
+    for factory in (
+        get_ai_providers,
+        get_redis,
+        get_blackboard,
+        get_task_queue,
+        get_run_ledger,
+        get_capability_registry,
+        get_rate_limit_observer,
+        get_rate_limiter,
+        get_planner,
+        get_grounding_gate,
+        get_supervisor,
+        get_turn_orchestrator,
+        get_auth_service,
+        get_pipeline,
+        get_ingestion_service,
+        get_session_documents,
+        get_retrieval_service,
+        get_chat_service,
+    ):
+        factory.cache_clear()
+
+
+@lru_cache(maxsize=1)
+def get_ai_providers() -> tuple[Embedder, GenerativeLLM]:
+    """The process's one embedder + LLM, built once.
+
+    :func:`_build_ai_providers` is cheap in itself, but each call constructs a real
+    provider client -- and an ``Anthropic()`` carries its own HTTP connection pool.
+    A dozen dependency factories each building their own meant a dozen pools where
+    one does. Caching here also means one rate-limit observer subject and one
+    metered wrapper, rather than a fresh wrapper per factory over the same bucket.
+
+    Kept separate from the builder so the builder stays a plain function of its
+    settings; this is the only thing that decides there should be exactly one.
+    Tests that swap provider classes must clear it -- see :func:`reset_caches`.
+    """
+    return _build_ai_providers(get_settings())
+
+
+def _metered(llm: GenerativeLLM, settings: Settings) -> GenerativeLLM:
+    """Wrap ``llm`` in the shared rate limiter, or return it untouched if disabled.
+
+    The offline fake is deliberately *not* wrapped: it makes no provider call, so
+    metering it would only make tests wait on a budget nothing is spending.
+    """
+    limiter = get_rate_limiter()
+    if limiter is None:
+        return llm
+    from industryiq.core.ratelimit import RateLimitedLLM
+
+    return RateLimitedLLM(llm, limiter, wait_s=settings.llm_rate_limit_wait_s)
 
 
 def _build_milvus_store(settings: Settings, dim: int) -> VectorStore:
@@ -278,7 +353,7 @@ def get_capability_registry() -> dict[str, Capability]:
       single-capability. Database lookup slots in here later.
     """
     settings = get_settings()
-    _embedder, llm = _build_ai_providers(settings)
+    _embedder, llm = get_ai_providers()
     capabilities: list[Capability] = [
         IndustryAnalysisCapability(get_retrieval_service(), llm, k=settings.agent_capability_k)
     ]
@@ -288,9 +363,48 @@ def get_capability_registry() -> dict[str, Capability]:
                 model_id=settings.anthropic_llm_model_id,
                 api_key=settings.anthropic_api_key,
                 max_searches=settings.agent_web_search_max_uses,
+                # Talks to the SDK directly, so the LLM-port decorator cannot reach
+                # it -- and it is a fan-out node, so it is exactly what bursts.
+                limiter=get_rate_limiter(),
+                limiter_wait_s=settings.llm_rate_limit_wait_s,
             )
         )
     return {capability.name: capability for capability in capabilities}
+
+
+@lru_cache(maxsize=1)
+def get_rate_limit_observer() -> RateLimitObserver:
+    """Return the process-wide record of the provider's reported rate limits.
+
+    Cached because it *is* the record -- a fresh observer per caller would forget
+    every sighting. Always built, even with the limiter disabled: knowing the real
+    ceilings is what tells you whether to switch the limiter on, and at what value.
+    """
+    return RateLimitObserver()
+
+
+@lru_cache(maxsize=1)
+def get_rate_limiter() -> RateLimiter | None:
+    """Return the process-wide provider rate limiter, or ``None`` when disabled.
+
+    ``LLM_RATE_LIMIT_RPS`` = 0 (the default) means no admission control, so every
+    pre-existing caller behaves exactly as before. Redis-backed when REDIS_URL is
+    set -- which is the only configuration that actually works for a worker fleet,
+    since an in-process bucket gives each worker its own full budget while the
+    provider counts them against one. Cached, because the bucket *is* the state:
+    two limiter instances are two budgets.
+    """
+    settings = get_settings()
+    rps = settings.llm_rate_limit_rps
+    if rps <= 0:
+        return None
+    from industryiq.core.ratelimit import InMemoryRateLimiter, RedisRateLimiter
+
+    burst = settings.llm_rate_limit_burst or max(1, ceil(rps))
+    redis = get_redis()
+    if redis is not None:
+        return RedisRateLimiter(redis, rate_per_s=rps, burst=burst)
+    return InMemoryRateLimiter(rate_per_s=rps, burst=burst)
 
 
 @lru_cache(maxsize=1)
@@ -301,7 +415,7 @@ def get_planner() -> Planner:
     a complex turn's cost and rate-limit pressure (P1-5).
     """
     settings = get_settings()
-    _embedder, llm = _build_ai_providers(settings)
+    _embedder, llm = get_ai_providers()
     return LlmPlanner(llm, max_nodes=settings.agent_max_plan_nodes)
 
 
@@ -322,7 +436,7 @@ def get_grounding_gate() -> GroundingGate | None:
     if settings.chat_grounding_gate == "off":
         return None
     if settings.chat_grounding_gate == "llm":
-        _embedder, llm = _build_ai_providers(settings)
+        _embedder, llm = get_ai_providers()
         return LlmGroundingGate(llm)
     return DeterministicGroundingGate()
 
@@ -335,7 +449,7 @@ def get_supervisor() -> Supervisor:
     distributed run coordinates through Redis when it is configured.
     """
     settings = get_settings()
-    _embedder, llm = _build_ai_providers(settings)
+    _embedder, llm = get_ai_providers()
     return Supervisor(
         get_task_queue(),
         get_blackboard(),
@@ -373,8 +487,7 @@ def build_local_executor(*, inject_failure: bool = False) -> LocalExecutor:
     ``inject_failure`` stages the "B breaks" beat -- a node crashes and, with no
     recovery, the whole run is lost.
     """
-    settings = get_settings()
-    _embedder, llm = _build_ai_providers(settings)
+    _embedder, llm = get_ai_providers()
     failure_hook = CrashOnceHook() if inject_failure else no_failure
     return LocalExecutor(
         get_capability_registry(),
@@ -396,7 +509,7 @@ def get_turn_orchestrator() -> AgentTurnOrchestrator:
     through the Supervisor + worker queue; the default runs them in-process.
     """
     settings = get_settings()
-    _embedder, llm = _build_ai_providers(settings)
+    _embedder, llm = get_ai_providers()
     executor: PlanExecutor = (
         get_supervisor()
         if settings.chat_agent_executor == "distributed"
@@ -447,7 +560,7 @@ def get_current_user(
 def get_pipeline() -> RagPipeline:
     """Return the process-wide pipeline (built once, then cached)."""
     settings = get_settings()
-    embedder, llm = _build_ai_providers(settings)
+    embedder, llm = get_ai_providers()
     store = _build_vector_store(settings, embedder.dim)
     retriever = Retriever(embedder, store, min_chunk_chars=settings.retrieval_min_chunk_chars)
     return RagPipeline(retriever, llm, chunk_min_chars=settings.chunk_min_chars)
@@ -475,7 +588,7 @@ def get_session_documents() -> SessionDocumentStore:
     only the one process sees and which is cleared on restart.
     """
     settings = get_settings()
-    embedder, _ = _build_ai_providers(settings)
+    embedder, _ = get_ai_providers()
     redis = get_redis()
     if redis is not None:
         from industryiq.core.retrieval.adapters.session_documents_redis import (
@@ -498,7 +611,7 @@ def get_retrieval_service() -> RetrievalService:
     never drift.
     """
     settings = get_settings()
-    embedder, llm = _build_ai_providers(settings)
+    embedder, llm = get_ai_providers()
     vector_store = _build_vector_store(settings, embedder.dim)
     # How to search, once we've decided to. "llm" classifies strategy + filter +
     # weights per question (needs a Milvus-class store to exercise the non-default
@@ -552,7 +665,7 @@ def _build_grounding_gate(settings: Settings, llm: GenerativeLLM) -> GroundingGa
 def get_chat_service() -> ChatService:
     """Return the process-wide chat service (built once, then cached)."""
     settings = get_settings()
-    _embedder, llm = _build_ai_providers(settings)
+    _embedder, llm = get_ai_providers()
     # Tell the router about web search only when the registry actually has it (it is
     # registered only with an Anthropic key), so a "what happened last week" turn is
     # escalated to the tier that can dispatch it -- and is not escalated to a tier

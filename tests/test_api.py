@@ -4,11 +4,13 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+import industryiq.api.deps as deps
 from industryiq.api.app import app
 from industryiq.api.deps import get_pipeline
 from industryiq.core.embeddings import FakeEmbedder
 from industryiq.core.generation import FakeLLM
 from industryiq.core.pipeline import RagPipeline
+from industryiq.core.ratelimit import RateLimitObserver
 from industryiq.core.retrieval import Retriever
 from industryiq.core.vectorstore import InMemoryVectorStore
 
@@ -63,9 +65,9 @@ def test_get_pipeline_uses_in_memory_without_database_url(
 ) -> None:
     monkeypatch.setenv("RAG_PROVIDER", "fake")
     monkeypatch.delenv("DATABASE_URL", raising=False)
-    get_pipeline.cache_clear()
+    deps.reset_caches()
     assert isinstance(get_pipeline(), RagPipeline)
-    get_pipeline.cache_clear()
+    deps.reset_caches()
 
 
 def test_get_pipeline_uses_pgvector_when_database_url_set(
@@ -81,10 +83,10 @@ def test_get_pipeline_uses_pgvector_when_database_url_set(
     monkeypatch.setenv("RAG_PROVIDER", "fake")
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@host/db")
     monkeypatch.setattr("industryiq.api.deps.PgVectorStore", FakePg)
-    get_pipeline.cache_clear()
+    deps.reset_caches()
     assert isinstance(get_pipeline(), RagPipeline)
     assert recorded["dsn"] == "postgresql://u:p@host/db"
-    get_pipeline.cache_clear()
+    deps.reset_caches()
 
 
 def test_get_pipeline_uses_bedrock_when_provider_is_bedrock(
@@ -118,17 +120,17 @@ def test_get_pipeline_uses_bedrock_when_provider_is_bedrock(
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setattr("industryiq.core.bedrock.BedrockEmbedder", FakeBedrockEmbedder)
     monkeypatch.setattr("industryiq.core.bedrock.BedrockLLM", FakeBedrockLLM)
-    get_pipeline.cache_clear()
+    deps.reset_caches()
     assert isinstance(get_pipeline(), RagPipeline)
     assert recorded == {"max_tokens": 16_000, "stream_max_tokens": 64_000}
-    get_pipeline.cache_clear()
+    deps.reset_caches()
 
 
 def test_get_pipeline_uses_anthropic_when_provider_is_anthropic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Stub the local provider classes so no model download / API client happens.
-    recorded: dict[str, int] = {}
+    recorded: dict[str, object] = {}
 
     class FakeLocalEmbedder:
         @property
@@ -142,9 +144,11 @@ def test_get_pipeline_uses_anthropic_when_provider_is_anthropic(
             api_key: str | None,
             max_tokens: int,
             stream_max_tokens: int,
+            observer: object | None = None,
         ) -> None:
             recorded["max_tokens"] = max_tokens
             recorded["stream_max_tokens"] = stream_max_tokens
+            recorded["observer"] = observer
 
         def generate(self, prompt: str) -> str:
             return "local-ish"
@@ -153,10 +157,15 @@ def test_get_pipeline_uses_anthropic_when_provider_is_anthropic(
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setattr("industryiq.core.anthropic_llm.AnthropicLLM", FakeAnthropicLLM)
     monkeypatch.setattr("industryiq.core.local_embeddings.LocalEmbedder", FakeLocalEmbedder)
-    get_pipeline.cache_clear()
+    deps.reset_caches()
     assert isinstance(get_pipeline(), RagPipeline)
-    assert recorded == {"max_tokens": 16_000, "stream_max_tokens": 64_000}
-    get_pipeline.cache_clear()
+    assert recorded["max_tokens"] == 16_000
+    assert recorded["stream_max_tokens"] == 64_000
+    # The rate-limit observer must actually reach the adapter -- this is the only
+    # place the provider's anthropic-ratelimit-* headers are visible, so a silent
+    # unwiring would leave /debug/ratelimit permanently empty with no error.
+    assert isinstance(recorded["observer"], RateLimitObserver)
+    deps.reset_caches()
 
 
 def test_admin_ingest_pdf(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:

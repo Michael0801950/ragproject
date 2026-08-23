@@ -34,7 +34,10 @@ dependencies = [
 # Pillow: the figure tests build tiny in-memory PNGs to exercise the crop/encode and
 # placeholder-splice logic offline. In production it arrives transitively via the docling
 # extra, but the default (offline) suite must run without that heavy PyTorch extra.
-dev = ["ruff", "mypy", "pytest", "pytest-cov", "pre-commit", "httpx", "fakeredis", "Pillow"]
+# ``lupa`` is what lets fakeredis evaluate Lua, so the rate limiter's token-bucket
+# script -- the atomic path that makes one budget safe to share across a worker
+# fleet -- is tested for real offline instead of only in production.
+dev = ["ruff", "mypy", "pytest", "pytest-cov", "pre-commit", "httpx", "fakeredis", "lupa", "Pillow"]
 # Local-dev AI provider (RAG_PROVIDER=anthropic): a CPU embedder for retrieval.
 # Not needed in production, which uses Bedrock.
 local = ["fastembed>=0.3"]

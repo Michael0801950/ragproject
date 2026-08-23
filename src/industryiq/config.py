@@ -80,6 +80,17 @@ class Settings:
     # Each node costs at least one more LLM call, so this one dial bounds a run's cost,
     # its rate-limit pressure, and how big the synthesis prompt grows.
     agent_max_plan_nodes: int = 8
+    # Admission control in front of the provider's org-wide rate limit, shared by
+    # every provider call the app makes (chat, planner, each fan-out node, the
+    # judge). ``rps`` is the sustained ceiling and 0 disables the limiter entirely
+    # (previous behaviour: no admission control). ``burst`` is the bucket's capacity
+    # -- how much a quiet period may bank for one fan-out to spend at once -- and 0
+    # derives one second's worth. ``wait_s`` bounds how long a call queues for
+    # admission before failing, which at a worker is a reclaimable node failure
+    # rather than a lost run. Fleet-shared via Redis when REDIS_URL is set.
+    llm_rate_limit_rps: float = 0.0
+    llm_rate_limit_burst: int = 0
+    llm_rate_limit_wait_s: float = 30.0
     # Max Anthropic server-side web searches per web_search capability call. The
     # web_search tool is registered only when an ANTHROPIC_API_KEY is available.
     agent_web_search_max_uses: int = 5
@@ -306,6 +317,9 @@ def get_settings() -> Settings:
         agent_worker_batch=int(os.getenv("AGENT_WORKER_BATCH", "4")),
         agent_capability_k=int(os.getenv("AGENT_CAPABILITY_K", "6")),
         agent_max_plan_nodes=int(os.getenv("AGENT_MAX_PLAN_NODES", "8")),
+        llm_rate_limit_rps=float(os.getenv("LLM_RATE_LIMIT_RPS", "0")),
+        llm_rate_limit_burst=int(os.getenv("LLM_RATE_LIMIT_BURST", "0")),
+        llm_rate_limit_wait_s=float(os.getenv("LLM_RATE_LIMIT_WAIT_S", "30")),
         agent_web_search_max_uses=int(os.getenv("AGENT_WEB_SEARCH_MAX_USES", "5")),
         agent_failure_mode=os.getenv("AGENT_FAILURE_MODE", "off"),
         chat_agent_executor=os.getenv("CHAT_AGENT_EXECUTOR", "local"),

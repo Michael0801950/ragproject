@@ -14,11 +14,14 @@ from pydantic import BaseModel
 from industryiq.api.deps import (
     get_blackboard,
     get_pipeline,
+    get_rate_limit_observer,
+    get_rate_limiter,
     get_redis,
     get_run_ledger,
     get_task_queue,
 )
 from industryiq.api.security import require_debug_key
+from industryiq.config import get_settings
 from industryiq.core.agents.worker import DEFAULT_QUEUE
 from industryiq.core.pipeline import RagPipeline
 from industryiq.core.redis_client import ping as redis_ping
@@ -154,6 +157,29 @@ def queue_stats() -> QueueStats:
         inflight=len(queue.inflight(DEFAULT_QUEUE)),
         dead=len(queue.dead(DEFAULT_QUEUE)),
     )
+
+
+@router.get("/debug/ratelimit", dependencies=[Depends(require_debug_key)])
+def rate_limit_status() -> dict[str, Any]:
+    """What we configured, next to what the provider last told us it allows.
+
+    The two halves are the point: ``configured`` is the bucket we admit against,
+    ``observed`` is the org's real ceiling as reported on the last non-streamed
+    Anthropic response. Comparing them is how a guessed setting becomes a measured
+    one. ``observed`` stays empty until a real call has been made (and always on
+    Bedrock, which does not report these headers).
+    """
+    settings = get_settings()
+    snapshot = get_rate_limit_observer().latest
+    return {
+        "configured": {
+            "rps": settings.llm_rate_limit_rps,
+            "burst": settings.llm_rate_limit_burst,
+            "wait_s": settings.llm_rate_limit_wait_s,
+            "enabled": get_rate_limiter() is not None,
+        },
+        "observed": None if snapshot.empty else snapshot.as_dict(),
+    }
 
 
 @router.get("/debug/chunks", dependencies=[Depends(require_debug_key)])

@@ -1,26 +1,15 @@
 import pytest
 
-from industryiq.api.deps import (
-    get_capability_registry,
-    get_chat_service,
-    get_planner,
-    get_retrieval_service,
-    get_session_documents,
-    get_turn_orchestrator,
-)
+import industryiq.api.deps as deps
+from industryiq.api.deps import get_chat_service
 from industryiq.core.chat import ChatService
 
 
 def _clear_caches() -> None:
-    # get_chat_service now builds the retrieval service AND the turn orchestrator
-    # (planner + capability registry); clear the whole chain so a monkeypatched
-    # store is picked up on rebuild.
-    get_chat_service.cache_clear()
-    get_turn_orchestrator.cache_clear()
-    get_capability_registry.cache_clear()
-    get_planner.cache_clear()
-    get_retrieval_service.cache_clear()
-    get_session_documents.cache_clear()
+    # get_chat_service builds the retrieval service, the turn orchestrator (planner
+    # + capability registry) and the shared providers; clear the whole chain so a
+    # monkeypatched store is picked up on rebuild. deps owns the list.
+    deps.reset_caches()
 
 
 def test_get_chat_service_uses_in_memory_without_database_url(

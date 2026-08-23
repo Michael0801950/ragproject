@@ -22,6 +22,7 @@ from typing import Any
 from industryiq.core.agents.models import CapabilityResult
 from industryiq.core.agents.ports import Capability
 from industryiq.core.generation import LLM, generate_answer
+from industryiq.core.ratelimit import RateLimiter, acquire
 from industryiq.core.retrieval.ports import CorpusRetriever
 from industryiq.core.vectorstore import Hit
 
@@ -156,11 +157,19 @@ class WebSearchCapability(Capability):
         max_searches: int = 5,
         tool_type: str = WEB_SEARCH_TOOL,
         client: Any | None = None,
+        limiter: RateLimiter | None = None,
+        limiter_wait_s: float = 30.0,
     ) -> None:
         self._model_id = model_id
         self._max_tokens = max_tokens
         self._max_searches = max_searches
         self._tool_type = tool_type
+        # This capability calls the SDK directly rather than through the ``LLM``
+        # port, so the ``RateLimitedLLM`` decorator that meters every other provider
+        # call in the app cannot see it. It takes the shared limiter itself instead.
+        # ``None`` = unmetered, which is the default everywhere until it is enabled.
+        self._limiter = limiter
+        self._limiter_wait_s = limiter_wait_s
         if client is not None:
             self._client: Any = client
         else:
@@ -176,6 +185,10 @@ class WebSearchCapability(Capability):
         message: Any = None
         # Server-tool loop: resume a paused search turn (bounded so a stuck loop ends).
         for _ in range(self._max_searches + 2):
+            # Metered per iteration, not per ``run``: a resumed search turn is another
+            # provider call, and a long tool loop is several of them back to back.
+            if self._limiter is not None:
+                acquire(self._limiter, "llm", wait_s=self._limiter_wait_s)
             message = self._client.messages.create(
                 model=self._model_id,
                 max_tokens=self._max_tokens,
