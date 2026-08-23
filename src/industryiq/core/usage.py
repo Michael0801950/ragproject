@@ -59,6 +59,11 @@ class UsageSnapshot:
 
     ``input_tokens`` excludes cached input, which the API reports separately; see
     :attr:`billed_input_tokens` for why that split is kept rather than summed away.
+
+    ``web_search_requests`` is not a token count at all -- it is the server-side
+    `web_search` tool's own billable unit, charged per search on top of the tokens the
+    results consume. It rides here because it arrives in the same ``usage`` block and
+    is otherwise invisible: a run's search fees do not show up in any token total.
     """
 
     calls: int = 0
@@ -66,6 +71,7 @@ class UsageSnapshot:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    web_search_requests: int = 0
 
     @property
     def empty(self) -> bool:
@@ -100,6 +106,7 @@ class UsageSnapshot:
             output_tokens=self.output_tokens + other.output_tokens,
             cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
             cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
+            web_search_requests=self.web_search_requests + other.web_search_requests,
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -110,6 +117,7 @@ class UsageSnapshot:
             "output_tokens": self.output_tokens,
             "cache_read_tokens": self.cache_read_tokens,
             "cache_write_tokens": self.cache_write_tokens,
+            "web_search_requests": self.web_search_requests,
             "billed_input_tokens": self.billed_input_tokens,
             "mean_input_tokens": round(self.mean_input_tokens, 1),
             "mean_output_tokens": round(self.mean_output_tokens, 1),
@@ -133,11 +141,14 @@ def read_usage(usage: Any) -> UsageSnapshot:
         value = getattr(usage, name, None)
         return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
+    server = getattr(usage, "server_tool_use", None)
+    searches = getattr(server, "web_search_requests", None)
     fields = (
         count("input_tokens"),
         count("output_tokens"),
         count("cache_read_input_tokens"),
         count("cache_creation_input_tokens"),
+        searches if isinstance(searches, int) and searches >= 0 else 0,
     )
     if not any(fields):
         # Nothing readable. ``calls`` stays 0 so this cannot masquerade as a real call

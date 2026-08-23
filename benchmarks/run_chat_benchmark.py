@@ -107,6 +107,7 @@ from industryiq.core.retrieval import (
     SearchStrategyRouter,
     ThresholdFilter,
 )
+from industryiq.core.usage import UsageRecorder
 from industryiq.core.vectorstore import Hit, VectorStore
 
 HERE = Path(__file__).resolve().parent
@@ -140,25 +141,38 @@ REWRITERS: dict[str, Callable[[GenerativeLLM], QueryRewriter]] = {
 # --------------------------------------------------------------------------- #
 # Provider wiring (isolated composition root, mirrors api/deps.py)
 # --------------------------------------------------------------------------- #
-def build_providers(settings: Settings) -> tuple[Embedder, GenerativeLLM]:
+def build_providers(
+    settings: Settings, usage: UsageRecorder | None = None
+) -> tuple[Embedder, GenerativeLLM]:
     """The embedder + chat LLM for ``settings.provider`` -- the same real providers
     the app wires up (mirrors ``api/deps._build_ai_providers``), minus the offline
     ``fake`` option: this benchmark queries the live pgvector store and calls a real
     chat model, so the embedder must match the table and the LLM must really answer.
+
+    Pass a ``usage`` recorder to make the run self-costing. The app wires one from
+    ``deps``; a benchmark builds its own providers and so would otherwise report
+    nothing, which is exactly how a paid run's price ended up being reconstructed by
+    hand. The recorder is optional so the older chat benchmark is unaffected.
     """
     if settings.provider == "bedrock":
         from industryiq.core.bedrock import BedrockEmbedder, BedrockLLM
 
         return (
             BedrockEmbedder(model_id=settings.bedrock_embed_model_id, region=settings.aws_region),
-            BedrockLLM(model_id=settings.bedrock_llm_model_id, region=settings.aws_region),
+            BedrockLLM(
+                model_id=settings.bedrock_llm_model_id,
+                region=settings.aws_region,
+                usage=usage,
+            ),
         )
     if settings.provider == "anthropic":
         from industryiq.core.anthropic_llm import AnthropicLLM
         from industryiq.core.local_embeddings import LocalEmbedder
 
         return LocalEmbedder(), AnthropicLLM(
-            model_id=settings.anthropic_llm_model_id, api_key=settings.anthropic_api_key
+            model_id=settings.anthropic_llm_model_id,
+            api_key=settings.anthropic_api_key,
+            usage=usage,
         )
     raise SystemExit(
         f"provider {settings.provider!r} has no real chat LLM/embedder; this benchmark "

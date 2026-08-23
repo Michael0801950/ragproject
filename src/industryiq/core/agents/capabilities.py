@@ -24,6 +24,7 @@ from industryiq.core.agents.ports import Capability
 from industryiq.core.generation import LLM, generate_answer
 from industryiq.core.ratelimit import RateLimiter, acquire
 from industryiq.core.retrieval.ports import CorpusRetriever
+from industryiq.core.usage import UsageRecorder
 from industryiq.core.vectorstore import Hit
 
 
@@ -159,6 +160,7 @@ class WebSearchCapability(Capability):
         client: Any | None = None,
         limiter: RateLimiter | None = None,
         limiter_wait_s: float = 30.0,
+        usage: UsageRecorder | None = None,
     ) -> None:
         self._model_id = model_id
         self._max_tokens = max_tokens
@@ -170,6 +172,11 @@ class WebSearchCapability(Capability):
         # ``None`` = unmetered, which is the default everywhere until it is enabled.
         self._limiter = limiter
         self._limiter_wait_s = limiter_wait_s
+        # Same blind spot, same fix: this is also the only place the server-side
+        # ``web_search`` tool's own billable unit shows up, as
+        # ``usage.server_tool_use.web_search_requests``. It is charged per search on
+        # top of the tokens, and appears in no token total.
+        self._usage = usage
         if client is not None:
             self._client: Any = client
         else:
@@ -195,6 +202,8 @@ class WebSearchCapability(Capability):
                 messages=messages,
                 tools=tools,
             )
+            if self._usage is not None:
+                self._usage.record(getattr(message, "usage", None))
             if getattr(message, "stop_reason", None) != "pause_turn":
                 break
             messages.append({"role": "assistant", "content": message.content})

@@ -28,6 +28,7 @@ from dataclasses import dataclass
 
 from anthropic import Anthropic
 
+from industryiq.core.usage import UsageRecorder
 from industryiq.core.vectorstore import Hit
 
 # A different (and stronger) model than the chatbot's, so the evaluation is
@@ -133,9 +134,14 @@ class JudgeLLM:
         model_id: str = DEFAULT_JUDGE_MODEL,
         api_key: str | None = None,
         max_tokens: int = 1024,
+        usage: UsageRecorder | None = None,
     ) -> None:
         self._model_id = model_id
         self._max_tokens = max_tokens
+        # Its own recorder, not the chat model's: the judge runs a *different* and
+        # more expensive model, so pooling the two would price every token at one
+        # rate and get the run's cost wrong in whichever direction the mix leaned.
+        self._usage = usage
         # api_key=None lets the SDK fall back to the ANTHROPIC_API_KEY env var.
         self._client = Anthropic(api_key=api_key)
 
@@ -158,6 +164,8 @@ class JudgeLLM:
             ],
             output_config={"format": {"type": "json_schema", "schema": JUDGE_SCHEMA}},
         )
+        if self._usage is not None:
+            self._usage.record(message.usage)
         text = next((block.text for block in message.content if block.type == "text"), "")
         data = json.loads(text)
         return JudgeVerdict(

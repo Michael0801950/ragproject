@@ -50,6 +50,38 @@ def test_cached_input_is_kept_apart_from_fresh_input() -> None:
     assert snapshot.billed_input_tokens == 4600
 
 
+def test_server_side_searches_are_read_off_the_nested_block() -> None:
+    # web_search's billable unit lives at usage.server_tool_use.web_search_requests and
+    # is charged per search on top of tokens -- it appears in no token total, so a run
+    # that missed it would under-report its own cost.
+    snapshot = read_usage(
+        _Usage(input_tokens=900, output_tokens=200, server_tool_use=_Usage(web_search_requests=3))
+    )
+    assert snapshot.web_search_requests == 3
+
+
+def test_a_response_with_no_server_tools_reports_no_searches() -> None:
+    assert read_usage(usage()).web_search_requests == 0
+    # ...and a malformed nested block does not raise, same rule as everywhere else.
+    assert read_usage(_Usage(input_tokens=5, server_tool_use="nonsense")).web_search_requests == 0
+
+
+def test_a_search_only_response_still_counts_as_a_call() -> None:
+    # Nothing but a search: not "unreadable", so it must not be silently dropped.
+    snapshot = read_usage(_Usage(server_tool_use=_Usage(web_search_requests=2)))
+    assert snapshot.calls == 1
+    assert not snapshot.empty
+
+
+def test_searches_accumulate_across_the_loop() -> None:
+    # WebSearchCapability records once per pause_turn iteration, so a long tool loop
+    # is several records that must sum rather than overwrite.
+    recorder = UsageRecorder()
+    for _ in range(3):
+        recorder.record(_Usage(output_tokens=10, server_tool_use=_Usage(web_search_requests=2)))
+    assert recorder.total.web_search_requests == 6
+
+
 def test_an_unreadable_object_is_empty_rather_than_an_error() -> None:
     # None is the realistic case: a fake LLM, or an SDK that stopped sending usage.
     assert read_usage(None).empty

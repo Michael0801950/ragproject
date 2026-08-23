@@ -45,6 +45,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import cost as cost_lib
 import gate as gate_lib
 import judge as judge_lib
 import metrics
@@ -76,6 +77,7 @@ from industryiq.core.retrieval import (
     Retriever,
     ThresholdFilter,
 )
+from industryiq.core.usage import UsageRecorder
 from industryiq.core.vectorstore import Hit
 
 HERE = Path(__file__).resolve().parent
@@ -96,6 +98,10 @@ class Components:
     synthesizer: Synthesizer
     retrieval: RetrievalService
     llm: GenerativeLLM
+    # One recorder per *model*, because they are priced differently: the chat model
+    # covers the router, planner, nodes and synthesis, and `web_search` runs on the
+    # same model but is the only source of billable server-side searches.
+    usage: UsageRecorder
 
 
 def build_grounding(mode: str, llm: GenerativeLLM) -> GroundingGate | None:
@@ -117,8 +123,14 @@ def build_grounding(mode: str, llm: GenerativeLLM) -> GroundingGate | None:
 def build_components(
     settings: Settings, backend: str, k: int, max_web_searches: int, grounding_mode: str = "off"
 ) -> Components:
-    """Build the real router + planner + registry + executor the app serves."""
-    embedder, llm = build_providers(settings)
+    """Build the real router + planner + registry + executor the app serves.
+
+    Everything shares one ``UsageRecorder`` for the chat model, so the run can report
+    what it actually cost instead of leaving that to be reconstructed afterwards from
+    the console or estimated from call counts.
+    """
+    usage = UsageRecorder(window=10_000)
+    embedder, llm = build_providers(settings, usage)
     store = build_store(settings, backend, embedder.dim)
     retrieval = RetrievalService(
         retriever=Retriever(embedder, store, min_chunk_chars=settings.retrieval_min_chunk_chars),
@@ -139,6 +151,10 @@ def build_components(
             model_id=settings.anthropic_llm_model_id,
             api_key=settings.anthropic_api_key,
             max_searches=max_web_searches,
+            # Same model as the chat LLM, so it shares that recorder -- but it is the
+            # only caller that produces billable searches, which are charged on top
+            # of tokens and appear in no token total.
+            usage=usage,
         )
     return Components(
         # Same web-awareness the app wires, so routing accuracy here reflects
@@ -161,6 +177,7 @@ def build_components(
         synthesizer=Synthesizer(llm, grounding=build_grounding(grounding_mode, llm)),
         retrieval=retrieval,
         llm=llm,
+        usage=usage,
     )
 
 
@@ -421,10 +438,15 @@ def main(argv: list[str]) -> int:
     queries = spec["queries"][: args.limit] if args.limit is not None else spec["queries"]
 
     components = build_components(settings, args.backend, k, max_web, args.grounding)
+    judge_usage = UsageRecorder(window=10_000)
     judge = (
         None
         if args.no_judge
-        else judge_lib.JudgeLLM(model_id=args.judge_model, api_key=settings.anthropic_api_key)
+        else judge_lib.JudgeLLM(
+            model_id=args.judge_model,
+            api_key=settings.anthropic_api_key,
+            usage=judge_usage,
+        )
     )
 
     config: dict[str, Any] = {
@@ -456,6 +478,15 @@ def main(argv: list[str]) -> int:
 
     records, rows = evaluate(components, judge, queries, k)
     summary = summarize(records)
+    # Measured, not modelled: the token counts are exact, and only the per-million
+    # rates in cost.PRICES are hand-maintained. Reported even on a run that errored
+    # part-way, because a partial run still spent real money.
+    summary["cost"] = cost_lib.summarize_cost(
+        {
+            str(config["chat_model"]): components.usage.total,
+            **({} if judge is None else {judge.model_id: judge_usage.total}),
+        }
+    )
 
     if args.out:
         args.out.write_text(
