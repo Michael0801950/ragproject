@@ -4,9 +4,25 @@ Uses the default offline providers (RAG_PROVIDER unset -> FakeLLM/FakeEmbedder,
 REDIS_URL unset -> in-memory queue/blackboard/ledger), so it needs no network. The
 FakeLLM never returns JSON, so the planner exercises its single-node fallback --
 which is enough to prove the registry -> planner -> executor chain is wired.
+
+That "offline" was, until 2026-08-23, only true of a machine with no ``.env``. Here
+``.env`` sets ``RAG_PROVIDER=anthropic``, and :func:`~industryiq.config.get_settings`
+reads the environment fresh on every call -- so these three tests were quietly
+building a *real* ``AnthropicLLM`` and spending real tokens on every run, which is
+also why they took so long. The autouse fixture below makes the docstring true by
+unsetting what selects a provider, rather than trusting the absence of a file.
 """
 
+import pytest
+
 import industryiq.api.deps as deps
+
+
+@pytest.fixture(autouse=True)
+def _force_offline_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unset everything that would select a live backend for these tests."""
+    for name in ("RAG_PROVIDER", "REDIS_URL", "DATABASE_URL", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _clear_caches() -> None:

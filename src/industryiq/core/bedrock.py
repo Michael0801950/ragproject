@@ -5,6 +5,11 @@
 
 Both satisfy the same Protocols as the offline fakes, so they are drop-in
 replacements selected by configuration in ``api.deps``.
+
+Bedrock reports rate-limit quota through AWS rather than in response headers, so there
+is no counterpart here to the Anthropic adapter's ``RateLimitObserver``. Token *usage*
+is a different story: ``AnthropicBedrock`` returns the same SDK message shape, so the
+same :class:`~industryiq.core.usage.UsageRecorder` measures both providers.
 """
 
 import json
@@ -15,6 +20,7 @@ from anthropic import AnthropicBedrock
 
 from industryiq.core.embeddings import Embedder
 from industryiq.core.generation import GenerativeLLM
+from industryiq.core.usage import UsageRecorder
 
 
 class BedrockEmbedder(Embedder):
@@ -65,10 +71,12 @@ class BedrockLLM(GenerativeLLM):
         region: str = "us-east-1",
         max_tokens: int = 16_000,
         stream_max_tokens: int = 64_000,
+        usage: UsageRecorder | None = None,
     ) -> None:
         self._model_id = model_id
         self._max_tokens = max_tokens
         self._stream_max_tokens = stream_max_tokens
+        self._usage = usage
         self._client = AnthropicBedrock(aws_region=region)
 
     def generate(self, prompt: str) -> str:
@@ -77,12 +85,25 @@ class BedrockLLM(GenerativeLLM):
             max_tokens=self._max_tokens,
             messages=[{"role": "user", "content": prompt}],
         )
+        if self._usage is not None:
+            self._usage.record(message.usage)
         return "".join(block.text for block in message.content if block.type == "text")
 
     def stream(self, prompt: str) -> Iterator[str]:
+        """Stream the completion, recording usage once the stream is drained.
+
+        Same bargain as the Anthropic adapter: an abandoned iterator records nothing,
+        and the read is guarded so a telemetry failure cannot surface as a failed
+        answer.
+        """
         with self._client.messages.stream(
             model=self._model_id,
             max_tokens=self._stream_max_tokens,
             messages=[{"role": "user", "content": prompt}],
         ) as stream:
             yield from stream.text_stream
+            if self._usage is not None:
+                try:
+                    self._usage.record(stream.get_final_message().usage)
+                except Exception:  # noqa: BLE001 -- telemetry never fails the answer
+                    pass

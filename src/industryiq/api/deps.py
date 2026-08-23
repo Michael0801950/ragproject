@@ -83,6 +83,7 @@ from industryiq.core.retrieval import (
     SessionDocumentStore,
     ThresholdFilter,
 )
+from industryiq.core.usage import UsageRecorder
 from industryiq.core.vectorstore import InMemoryVectorStore, MultiVectorStore, VectorStore
 
 
@@ -116,6 +117,7 @@ def _build_ai_providers(settings: Settings) -> tuple[Embedder, GenerativeLLM]:
             region=settings.aws_region,
             max_tokens=settings.llm_max_tokens,
             stream_max_tokens=settings.llm_stream_max_tokens,
+            usage=get_usage_recorder(),
         )
         return embedder, _metered(llm, settings)
     if settings.provider == "anthropic":
@@ -129,6 +131,7 @@ def _build_ai_providers(settings: Settings) -> tuple[Embedder, GenerativeLLM]:
                 max_tokens=settings.llm_max_tokens,
                 stream_max_tokens=settings.llm_stream_max_tokens,
                 observer=get_rate_limit_observer(),
+                usage=get_usage_recorder(),
             ),
             settings,
         )
@@ -152,6 +155,7 @@ def reset_caches() -> None:
         get_run_ledger,
         get_capability_registry,
         get_rate_limit_observer,
+        get_usage_recorder,
         get_rate_limiter,
         get_planner,
         get_grounding_gate,
@@ -381,6 +385,19 @@ def get_rate_limit_observer() -> RateLimitObserver:
     ceilings is what tells you whether to switch the limiter on, and at what value.
     """
     return RateLimitObserver()
+
+
+@lru_cache(maxsize=1)
+def get_usage_recorder() -> UsageRecorder:
+    """Return the process-wide record of what provider calls actually spend.
+
+    The observer's counterpart: that one records the ceiling the provider reports,
+    this one records the consumption measured against it. Cached for the same reason
+    -- a fresh recorder per caller would total nothing -- and likewise always built,
+    because the whole point is to answer "what rate should the limiter be set to?"
+    with a measurement rather than the SOP's assumed 1,000 output tokens per call.
+    """
+    return UsageRecorder()
 
 
 @lru_cache(maxsize=1)

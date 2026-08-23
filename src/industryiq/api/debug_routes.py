@@ -19,6 +19,7 @@ from industryiq.api.deps import (
     get_redis,
     get_run_ledger,
     get_task_queue,
+    get_usage_recorder,
 )
 from industryiq.api.security import require_debug_key
 from industryiq.config import get_settings
@@ -161,13 +162,17 @@ def queue_stats() -> QueueStats:
 
 @router.get("/debug/ratelimit", dependencies=[Depends(require_debug_key)])
 def rate_limit_status() -> dict[str, Any]:
-    """What we configured, next to what the provider last told us it allows.
+    """What we configured, what the provider says it allows, and what we actually spend.
 
-    The two halves are the point: ``configured`` is the bucket we admit against,
-    ``observed`` is the org's real ceiling as reported on the last non-streamed
-    Anthropic response. Comparing them is how a guessed setting becomes a measured
-    one. ``observed`` stays empty until a real call has been made (and always on
-    Bedrock, which does not report these headers).
+    Three halves, which is one more than the SOP used to have. ``configured`` is the
+    bucket we admit against; ``observed`` is the org's real ceiling as reported on the
+    last non-streamed Anthropic response; ``usage`` is the measured cost of the calls
+    that went through. Together they are the whole of the retune arithmetic in
+    ``documentation/rate-limiting.md`` section 12 -- previously its
+    ``avg_output_tokens_per_call`` term had to be assumed, and now it can be read.
+
+    ``observed`` stays empty until a real call has been made, and always on Bedrock,
+    which does not report these headers. ``usage`` is populated on both providers.
     """
     settings = get_settings()
     snapshot = get_rate_limit_observer().latest
@@ -179,6 +184,7 @@ def rate_limit_status() -> dict[str, Any]:
             "enabled": get_rate_limiter() is not None,
         },
         "observed": None if snapshot.empty else snapshot.as_dict(),
+        "usage": get_usage_recorder().as_dict(),
     }
 
 

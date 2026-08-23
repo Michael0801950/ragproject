@@ -12,6 +12,7 @@ from industryiq.core.generation import FakeLLM
 from industryiq.core.pipeline import RagPipeline
 from industryiq.core.ratelimit import RateLimitObserver
 from industryiq.core.retrieval import Retriever
+from industryiq.core.usage import UsageRecorder
 from industryiq.core.vectorstore import InMemoryVectorStore
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -93,7 +94,7 @@ def test_get_pipeline_uses_bedrock_when_provider_is_bedrock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Stub the Bedrock classes so no AWS clients are constructed.
-    recorded: dict[str, int] = {}
+    recorded: dict[str, object] = {}
 
     class FakeBedrockEmbedder:
         def __init__(self, model_id: str, region: str) -> None: ...
@@ -109,9 +110,11 @@ def test_get_pipeline_uses_bedrock_when_provider_is_bedrock(
             region: str,
             max_tokens: int,
             stream_max_tokens: int,
+            usage: object | None = None,
         ) -> None:
             recorded["max_tokens"] = max_tokens
             recorded["stream_max_tokens"] = stream_max_tokens
+            recorded["usage"] = usage
 
         def generate(self, prompt: str) -> str:
             return "real-ish"
@@ -122,7 +125,12 @@ def test_get_pipeline_uses_bedrock_when_provider_is_bedrock(
     monkeypatch.setattr("industryiq.core.bedrock.BedrockLLM", FakeBedrockLLM)
     deps.reset_caches()
     assert isinstance(get_pipeline(), RagPipeline)
-    assert recorded == {"max_tokens": 16_000, "stream_max_tokens": 64_000}
+    assert recorded["max_tokens"] == 16_000
+    assert recorded["stream_max_tokens"] == 64_000
+    # Bedrock reports no rate-limit headers, so there is no observer to wire -- but it
+    # does return the same SDK message shape, so the usage recorder must reach it. This
+    # is the only assertion that would catch AWS token spend going uncounted.
+    assert isinstance(recorded["usage"], UsageRecorder)
     deps.reset_caches()
 
 
@@ -145,10 +153,12 @@ def test_get_pipeline_uses_anthropic_when_provider_is_anthropic(
             max_tokens: int,
             stream_max_tokens: int,
             observer: object | None = None,
+            usage: object | None = None,
         ) -> None:
             recorded["max_tokens"] = max_tokens
             recorded["stream_max_tokens"] = stream_max_tokens
             recorded["observer"] = observer
+            recorded["usage"] = usage
 
         def generate(self, prompt: str) -> str:
             return "local-ish"
@@ -165,6 +175,9 @@ def test_get_pipeline_uses_anthropic_when_provider_is_anthropic(
     # place the provider's anthropic-ratelimit-* headers are visible, so a silent
     # unwiring would leave /debug/ratelimit permanently empty with no error.
     assert isinstance(recorded["observer"], RateLimitObserver)
+    # Same reasoning for the usage recorder: unwired, it reports zero tokens forever
+    # and the SOP's retune arithmetic silently goes back to assuming its inputs.
+    assert isinstance(recorded["usage"], UsageRecorder)
     deps.reset_caches()
 
 
@@ -451,6 +464,32 @@ def test_debug_chunks_disabled_when_no_key_configured(
     monkeypatch.delenv("DEBUG_API_KEY", raising=False)
     # Even with a header, the endpoint is invisible (404) when unconfigured.
     assert client.get("/debug/chunks", headers={"X-Debug-Key": "anything"}).status_code == 404
+
+
+class _StubUsage:
+    """A response's ``usage`` block, without needing a response."""
+
+    def __init__(self, input_tokens: int, output_tokens: int) -> None:
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+
+
+def test_debug_ratelimit_reports_all_three_halves_of_the_retune_arithmetic(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The SOP in documentation/rate-limiting.md 12 is a single curl against this
+    # route, so a missing key there is a step of the procedure that cannot be run.
+    monkeypatch.setenv("DEBUG_API_KEY", "s3cret")
+    deps.get_usage_recorder().record(_StubUsage(input_tokens=900, output_tokens=350))
+    try:
+        body = client.get("/debug/ratelimit", headers={"X-Debug-Key": "s3cret"}).json()
+        assert set(body) == {"configured", "observed", "usage"}
+        assert body["configured"]["enabled"] in (True, False)
+        assert body["usage"]["total"]["mean_output_tokens"] == 350.0
+        # Empty rather than absent: no live call has been made in this test.
+        assert body["observed"] is None
+    finally:
+        deps.reset_caches()
 
 
 def test_debug_ui_page_is_served(client: TestClient) -> None:
