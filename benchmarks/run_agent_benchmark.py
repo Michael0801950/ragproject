@@ -69,6 +69,7 @@ from industryiq.core.chat.prompting import PROMPT_VERSION as CHAT_PROMPT_VERSION
 from industryiq.core.generation import PROMPT_VERSION as ANSWER_PROMPT_VERSION
 from industryiq.core.generation import GenerativeLLM, generate_answer
 from industryiq.core.grounding import DeterministicGroundingGate, GroundingGate, LlmGroundingGate
+from industryiq.core.ratelimit import RateLimitObserver
 from industryiq.core.retrieval import (
     FixedStrategyRouter,
     LlmQueryRewriter,
@@ -102,6 +103,10 @@ class Components:
     # covers the router, planner, nodes and synthesis, and `web_search` runs on the
     # same model but is the only source of billable server-side searches.
     usage: UsageRecorder
+    # The other half of the same telemetry: what the provider says our ceilings are.
+    # A sustained run is the best chance to see the headers, and the first baseline
+    # made 105 calls without reading one.
+    observer: RateLimitObserver
 
 
 def build_grounding(mode: str, llm: GenerativeLLM) -> GroundingGate | None:
@@ -130,7 +135,8 @@ def build_components(
     the console or estimated from call counts.
     """
     usage = UsageRecorder(window=10_000)
-    embedder, llm = build_providers(settings, usage)
+    observer = RateLimitObserver()
+    embedder, llm = build_providers(settings, usage, observer)
     store = build_store(settings, backend, embedder.dim)
     retrieval = RetrievalService(
         retriever=Retriever(embedder, store, min_chunk_chars=settings.retrieval_min_chunk_chars),
@@ -178,6 +184,7 @@ def build_components(
         retrieval=retrieval,
         llm=llm,
         usage=usage,
+        observer=observer,
     )
 
 
@@ -481,6 +488,10 @@ def main(argv: list[str]) -> int:
     # Measured, not modelled: the token counts are exact, and only the per-million
     # rates in cost.PRICES are hand-maintained. Reported even on a run that errored
     # part-way, because a partial run still spent real money.
+    # What the provider says we are allowed, next to what we just spent. Empty on
+    # Bedrock, which sends no such headers.
+    limits = components.observer.latest
+    summary["observed_limits"] = None if limits.empty else limits.as_dict()
     summary["cost"] = cost_lib.summarize_cost(
         {
             str(config["chat_model"]): components.usage.total,

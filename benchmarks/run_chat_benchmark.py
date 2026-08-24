@@ -92,6 +92,7 @@ from industryiq.core.chat import (
 from industryiq.core.embeddings import Embedder
 from industryiq.core.generation import GenerativeLLM
 from industryiq.core.pgvectorstore import PgVectorStore
+from industryiq.core.ratelimit import RateLimitObserver
 from industryiq.core.retrieval import (
     ContextExpander,
     FixedStrategyRouter,
@@ -142,17 +143,24 @@ REWRITERS: dict[str, Callable[[GenerativeLLM], QueryRewriter]] = {
 # Provider wiring (isolated composition root, mirrors api/deps.py)
 # --------------------------------------------------------------------------- #
 def build_providers(
-    settings: Settings, usage: UsageRecorder | None = None
+    settings: Settings,
+    usage: UsageRecorder | None = None,
+    observer: RateLimitObserver | None = None,
 ) -> tuple[Embedder, GenerativeLLM]:
     """The embedder + chat LLM for ``settings.provider`` -- the same real providers
     the app wires up (mirrors ``api/deps._build_ai_providers``), minus the offline
     ``fake`` option: this benchmark queries the live pgvector store and calls a real
     chat model, so the embedder must match the table and the LLM must really answer.
 
-    Pass a ``usage`` recorder to make the run self-costing. The app wires one from
-    ``deps``; a benchmark builds its own providers and so would otherwise report
-    nothing, which is exactly how a paid run's price ended up being reconstructed by
-    hand. The recorder is optional so the older chat benchmark is unaffected.
+    Pass a ``usage`` recorder to make the run self-costing, and an ``observer`` to
+    capture the provider's reported rate limits. The app wires both from ``deps``; a
+    benchmark builds its own providers and so would otherwise report neither. That is
+    exactly how a paid run's price ended up being reconstructed by hand -- and how the
+    2026-08-23 baseline made 105 real calls without once reading the
+    ``anthropic-ratelimit-*`` headers, which is the only place the org's real ceilings
+    appear. A sustained benchmark run is the *best* opportunity to see them, since it is
+    the one thing that reliably calls the provider. Both are optional so the older chat
+    benchmark is unaffected; Bedrock takes neither (AWS reports quota its own way).
     """
     if settings.provider == "bedrock":
         from industryiq.core.bedrock import BedrockEmbedder, BedrockLLM
@@ -173,6 +181,7 @@ def build_providers(
             model_id=settings.anthropic_llm_model_id,
             api_key=settings.anthropic_api_key,
             usage=usage,
+            observer=observer,
         )
     raise SystemExit(
         f"provider {settings.provider!r} has no real chat LLM/embedder; this benchmark "
