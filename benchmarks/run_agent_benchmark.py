@@ -384,6 +384,33 @@ def _round_stats(stats: dict[str, float]) -> dict[str, float]:
     return {key: round(value, 1) for key, value in stats.items()}
 
 
+def select_queries(
+    queries: list[dict[str, Any]],
+    tiers: str | None,
+    only: str | None,
+    limit: int | None,
+) -> list[dict[str, Any]]:
+    """Narrow the query set before spending anything on it.
+
+    A full run costs about $6, and roughly 80% of that is the complex tier. Since no
+    complex query carries ``gold_needles``, that 80% buys no judged evidence at all --
+    so a run asking "did answer quality change?" can skip it and cost cents. Pure and
+    ordered (``--tier``, then ``--only``, then ``--limit``) so the selection is
+    testable offline and reproducible from the recorded config.
+
+    A narrowed run is **not a baseline**: routing accuracy and complex recall over a
+    subset are not comparable with a full run's, and the caller is told so in the
+    summary via ``subset``.
+    """
+    if tiers:
+        wanted = {tier.strip() for tier in tiers.split(",") if tier.strip()}
+        queries = [q for q in queries if q.get("expected_tier") in wanted]
+    if only:
+        ids = {qid.strip() for qid in only.split(",") if qid.strip()}
+        queries = [q for q in queries if q.get("id") in ids]
+    return queries[:limit] if limit is not None else queries
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -421,6 +448,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--label", default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--tier",
+        default=None,
+        help=(
+            "Comma-separated expected_tier values to run (e.g. 'simple,retrieve'). "
+            "The cost lever: the complex tier is ~80%% of a full run's spend and, since "
+            "no complex query carries gold_needles, contributes nothing to the judged "
+            "axes -- so a question about answer quality can usually skip it."
+        ),
+    )
+    parser.add_argument(
+        "--only",
+        default=None,
+        help="Comma-separated query ids to run. Applied after --tier.",
+    )
     parser.add_argument("--out", type=Path, default=None)
     return parser.parse_args(argv)
 
@@ -442,7 +484,9 @@ def main(argv: list[str]) -> int:
     k = args.k or settings.chat_retrieval_k
     max_web = args.max_web_searches or settings.agent_web_search_max_uses
     spec = json.loads(args.queries.read_text(encoding="utf-8"))
-    queries = spec["queries"][: args.limit] if args.limit is not None else spec["queries"]
+    queries = select_queries(spec["queries"], args.tier, args.only, args.limit)
+    if not queries:
+        raise SystemExit("no queries matched --tier/--only; nothing to run (and nothing spent)")
 
     components = build_components(settings, args.backend, k, max_web, args.grounding)
     judge_usage = UsageRecorder(window=10_000)
@@ -482,6 +526,12 @@ def main(argv: list[str]) -> int:
         # tied back to the description it used is not reproducible.
         "kb_description": settings.chat_kb_description,
         "queries_file": args.queries.name,
+        # Loud, because a narrowed run's routing_accuracy is NOT comparable with a
+        # full run's -- and a subset JSON left lying around looks exactly like a
+        # baseline unless it says otherwise.
+        "subset": None
+        if not (args.tier or args.only or args.limit)
+        else {"tier": args.tier, "only": args.only, "limit": args.limit},
         "n_queries": len(queries),
         "n_chunks": count_chunks(settings.database_url) if settings.database_url else None,
     }

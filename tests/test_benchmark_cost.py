@@ -20,6 +20,7 @@ from industryiq.core.usage import UsageSnapshot
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 
 import cost as cost_lib  # noqa: E402
+from run_agent_benchmark import select_queries as cost_lib_select  # noqa: E402
 
 
 def snap(calls: int = 1, inp: int = 0, out: int = 0, searches: int = 0) -> UsageSnapshot:
@@ -99,3 +100,36 @@ def test_the_breakdown_survives_json() -> None:
 
     summary = cost_lib.summarize_cost({"claude-sonnet-4-6": snap(inp=1000, out=100, searches=2)})
     assert json.loads(json.dumps(summary))["per_model"]["claude-sonnet-4-6"]["web_searches"] == 2
+
+
+# --- narrowing a run before spending on it ----------------------------------------
+
+
+def test_tier_filter_drops_the_expensive_tier() -> None:
+    # ~80% of a full run's cost is the complex tier, and no complex query carries
+    # gold_needles -- so a question about answer quality can skip it entirely.
+    qs = [
+        {"id": "a", "expected_tier": "simple"},
+        {"id": "b", "expected_tier": "retrieve"},
+        {"id": "c", "expected_tier": "complex"},
+    ]
+    kept = cost_lib_select(qs, "simple,retrieve", None, None)
+    assert [q["id"] for q in kept] == ["a", "b"]
+
+
+def test_filters_apply_in_a_fixed_order() -> None:
+    # tier, then only, then limit -- so a recorded config replays exactly.
+    qs = [{"id": str(i), "expected_tier": "retrieve"} for i in range(5)]
+    assert [q["id"] for q in cost_lib_select(qs, "retrieve", "1,2,3", 2)] == ["1", "2"]
+
+
+def test_an_unmatched_filter_selects_nothing_rather_than_everything() -> None:
+    # The failure that matters: a typo in --tier silently running (and paying for)
+    # the full set. main() turns the empty list into an exit, before any spend.
+    qs = [{"id": "a", "expected_tier": "retrieve"}]
+    assert cost_lib_select(qs, "retreive", None, None) == []
+
+
+def test_no_filters_means_the_whole_set() -> None:
+    qs = [{"id": "a", "expected_tier": "retrieve"}]
+    assert cost_lib_select(qs, None, None, None) == qs
