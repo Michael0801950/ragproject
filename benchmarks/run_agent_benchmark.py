@@ -477,6 +477,10 @@ def main(argv: list[str]) -> int:
             "planner": PLANNER_PROMPT_VERSION,
             "synthesis": SYNTHESIS_PROMPT_VERSION,
         },
+        # Recorded because it is a *routing input*, not decor: the 2026-08-25 regression
+        # was caused by this string, not by any prompt, so a run whose numbers cannot be
+        # tied back to the description it used is not reproducible.
+        "kb_description": settings.chat_kb_description,
         "queries_file": args.queries.name,
         "n_queries": len(queries),
         "n_chunks": count_chunks(settings.database_url) if settings.database_url else None,

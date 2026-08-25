@@ -21,6 +21,20 @@ load_dotenv()
 # (which map to the ``publisher`` domain facet), the rough *date* span (the
 # ``published_date`` year facet), and the fact-dense content (why exact-figure
 # lookups favour lexical search). Keep it aligned with the ingested corpus.
+#
+# The **breadth of the fact-kinds list is load-bearing**, and was widened 2026-08-25
+# after it caused a measured routing regression. It previously ended at "market sizes,
+# forecasts, investment and adoption figures, and financial statistics" -- and the
+# router, reading that enumeration, correctly concluded the corpus could not hold
+# "documented AI incidents" or "compute capacity in H100-equivalents" (neither is a
+# market size, a forecast, an investment figure or a financial statistic). P1-10's
+# external-tool cue then correctly escalated both to the planner tier, where they were
+# answered ungrounded, uncited, and ~20x slower. The cue was not at fault; this list
+# was. Both queries route correctly again with the kinds below, and the cue keeps
+# working for questions the corpus genuinely cannot answer.
+#
+# So: when the corpus gains a kind of fact, add it here. An under-described corpus does
+# not degrade gracefully -- it silently escalates good lookups to the expensive tier.
 _DEFAULT_KB_DESCRIPTION = (
     "industry and market-research reports across five sectors -- artificial "
     "intelligence, finance and banking, healthcare, agriculture, and semiconductors "
@@ -28,7 +42,9 @@ _DEFAULT_KB_DESCRIPTION = (
     "Bain, Deloitte, EY), industry associations, academic and think-tank groups "
     "(e.g. Stanford HAI, WEF), and government and regulatory bodies (e.g. FDIC, the "
     "Federal Reserve, IMF); the reports are dense with market sizes, forecasts, "
-    "investment and adoption figures, and financial statistics"
+    "investment and adoption figures, financial statistics, technical and compute "
+    "benchmarks (e.g. training compute, hardware-equivalent capacity), safety and "
+    "incident counts, workforce and skills data, and policy and regulation tallies"
 )
 
 

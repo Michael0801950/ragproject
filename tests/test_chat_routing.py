@@ -1,3 +1,4 @@
+from industryiq.config import get_settings
 from industryiq.core.chat.adapters.routing import AlwaysRetrieveRouter, LlmRouter
 from industryiq.core.chat.models import Turn
 from industryiq.core.generation import FakeLLM
@@ -74,3 +75,33 @@ def test_web_awareness_does_not_change_how_a_verdict_is_read() -> None:
     ]:
         decision = LlmRouter(FakeLLM(response=verdict), KB, "web_search").route([], "q")
         assert (decision.should_retrieve, decision.needs_planning) == (retrieve, planning)
+
+
+# --- the KB description is a routing input (2026-08-25 regression) -----------------
+
+
+def test_the_kb_description_covers_the_fact_kinds_the_corpus_actually_holds() -> None:
+    """Guard the *cause* of a measured regression, not the wording that fixed it.
+
+    The shipped description used to enumerate only "market sizes, forecasts, investment
+    and adoption figures, and financial statistics". A router reading that correctly
+    concluded the corpus could not hold "documented AI incidents" or "compute capacity
+    in H100-equivalents" -- and P1-10's external-tool cue then correctly escalated both
+    to the planner, which answered them ungrounded and ~20x slower. The cue was fine;
+    the enumeration was too narrow.
+
+    So this asserts the *kinds* are represented, not any particular phrasing: an
+    under-described corpus does not degrade gracefully, it silently promotes good
+    lookups to the expensive tier, and nothing else in the suite would notice.
+    """
+    kb = get_settings().chat_kb_description.lower()
+    for kind in ("incident", "compute", "workforce", "regulation"):
+        assert kind in kb, f"the corpus holds {kind} facts but the router is not told so"
+
+
+def test_the_router_is_told_what_the_knowledge_base_holds() -> None:
+    # The description only works if it actually reaches the prompt.
+    llm = FakeLLM(response="SIMPLE")
+    LlmRouter(llm, get_settings().chat_kb_description, "web_search").route([], "q")
+    assert llm.last_prompt is not None
+    assert "incident" in llm.last_prompt.lower()
