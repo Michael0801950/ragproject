@@ -255,6 +255,7 @@ def evaluate(
     judge: judge_lib.JudgeLLM | None,
     queries: list[dict[str, Any]],
     k: int,
+    route_only: bool = False,
 ) -> tuple[list[Record], list[dict[str, Any]]]:
     records: list[Record] = []
     rows: list[dict[str, Any]] = []
@@ -271,16 +272,23 @@ def evaluate(
             decision = components.router.route([], q["query"])
             route_ms = (time.perf_counter() - t0) * 1000
             actual = tier_of(decision)
-            t1 = time.perf_counter()
-            text, hits, fan_out, trimmed = answer(components, actual, q["query"], k)
-            answer_ms = (time.perf_counter() - t1) * 1000
+            # --route-only stops here: the router has already produced the only signal
+            # this mode measures, and answering is ~99% of a run's cost.
+            if not route_only:
+                t1 = time.perf_counter()
+                text, hits, fan_out, trimmed = answer(components, actual, q["query"], k)
+                answer_ms = (time.perf_counter() - t1) * 1000
         except Exception as exc:  # noqa: BLE001 -- record and keep the paid run going
             error = f"{type(exc).__name__}: {exc}"
 
         routed_ok = error is None and actual == expected
         needles = q.get("gold_needles")
         rag_hit: bool | None = None
-        if needles is not None and error is None:
+        # `not route_only` matters: with no answer there are no hits, so this would
+        # score every needled query as a MISS and put a fabricated `rag_hit_rate: 0.0`
+        # in the summary. A gated axis that is absent fails loudly by design (P0-4); one
+        # that reports a made-up zero fails for a reason that never happened.
+        if needles is not None and error is None and not route_only:
             rag_hit = any(textmatch.contains_any(h.metadata.get("text", ""), needles) for h in hits)
 
         verdict: judge_lib.JudgeVerdict | None = None
@@ -389,14 +397,28 @@ def select_queries(
     tiers: str | None,
     only: str | None,
     limit: int | None,
+    exclude: str | None = None,
 ) -> list[dict[str, Any]]:
     """Narrow the query set before spending anything on it.
 
-    A full run costs about $6, and roughly 80% of that is the complex tier. Since no
-    complex query carries ``gold_needles``, that 80% buys no judged evidence at all --
-    so a run asking "did answer quality change?" can skip it and cost cents. Pure and
-    ordered (``--tier``, then ``--only``, then ``--limit``) so the selection is
-    testable offline and reproducible from the recorded config.
+    A full run costs about $6 and the complex tier is most of it, so a run asking a
+    narrower question can cost cents instead. Pure and ordered (``--tier``, then
+    ``--only``, then ``--exclude``, then ``--limit``) so the selection is testable
+    offline and reproducible from the recorded config.
+
+    ``exclude`` drops queries by id. It is for **ad-hoc narrowing** -- skipping a query
+    that is erroring, or an expensive one you are not asking about right now -- where
+    naming the twenty ids you *do* want via ``only`` would be tedious and easy to get
+    wrong. It is deliberately **not** part of the baseline recipe: a baseline runs the
+    whole set, because excluding queries makes ``routing_accuracy`` a different number
+    wearing the same name, and the subset it was first written for (``probe-current-*``)
+    is exactly the routing regression guard a baseline most wants present.
+
+    **An unknown id in ``exclude`` raises**, unlike ``only``, and the asymmetry is
+    deliberate: a typo in ``--only`` selects nothing and the run exits before spending,
+    while a typo in ``--exclude`` silently excludes nothing and spends *more* than
+    asked. The failure modes point opposite ways, so only one of them can be allowed to
+    pass quietly.
 
     A narrowed run is **not a baseline**: routing accuracy and complex recall over a
     subset are not comparable with a full run's, and the caller is told so in the
@@ -408,6 +430,15 @@ def select_queries(
     if only:
         ids = {qid.strip() for qid in only.split(",") if qid.strip()}
         queries = [q for q in queries if q.get("id") in ids]
+    if exclude:
+        drop = {qid.strip() for qid in exclude.split(",") if qid.strip()}
+        unknown = sorted(drop - {q.get("id") for q in queries})
+        if unknown:
+            raise ValueError(
+                f"--exclude names unknown query id(s): {', '.join(unknown)}. "
+                "Excluding nothing would spend more than intended, so this is an error."
+            )
+        queries = [q for q in queries if q.get("id") not in drop]
     return queries[:limit] if limit is not None else queries
 
 
@@ -419,7 +450,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--queries", type=Path, default=DEFAULT_QUERIES)
-    parser.add_argument("--backend", choices=["pgvector", "milvus"], default="pgvector")
+    parser.add_argument("--backend", choices=["milvus"], default="milvus")
     parser.add_argument("--provider", choices=["anthropic", "bedrock"], default=None)
     parser.add_argument("--k", type=int, default=None, help="Top-k for the retrieve tier.")
     parser.add_argument(
@@ -453,15 +484,37 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help=(
             "Comma-separated expected_tier values to run (e.g. 'simple,retrieve'). "
-            "The cost lever: the complex tier is ~80%% of a full run's spend and, since "
-            "no complex query carries gold_needles, contributes nothing to the judged "
-            "axes -- so a question about answer quality can usually skip it."
+            "The cost lever: the complex tier is ~80%% of a full run's spend. It now "
+            "carries gold_needles (added 2026-08-26), so skipping it does forfeit real "
+            "judged evidence -- use it to answer a narrow question cheaply, not to "
+            "stand in for a baseline."
         ),
     )
     parser.add_argument(
         "--only",
         default=None,
         help="Comma-separated query ids to run. Applied after --tier.",
+    )
+    parser.add_argument(
+        "--exclude",
+        default=None,
+        help=(
+            "Comma-separated query ids to drop, applied after --only. Ad-hoc narrowing "
+            "(skip an erroring or expensive query) -- NOT for baselines, which run the "
+            "whole set so routing_accuracy keeps one denominator. An unknown id is an "
+            "error: excluding nothing spends more, not less."
+        ),
+    )
+    parser.add_argument(
+        "--route-only",
+        action="store_true",
+        help=(
+            "Route every query but answer none -- one LLM call each, no retrieval, no "
+            "planning, no judge. The drift alarm for the KB description: an under-"
+            "described corpus silently promotes good lookups to the expensive tier, and "
+            "a mis-routed retrieve query is the only visible symptom. Pair with "
+            "--gate --thresholds benchmarks/thresholds_routing.json."
+        ),
     )
     parser.add_argument("--out", type=Path, default=None)
     return parser.parse_args(argv)
@@ -478,13 +531,14 @@ def main(argv: list[str]) -> int:
     settings = get_settings()
     if args.provider:
         settings = Settings(**{**settings.__dict__, "provider": args.provider})
-    if args.backend == "pgvector" and not settings.database_url:
-        raise SystemExit("DATABASE_URL is not set (the live Postgres store to retrieve from).")
 
     k = args.k or settings.chat_retrieval_k
     max_web = args.max_web_searches or settings.agent_web_search_max_uses
     spec = json.loads(args.queries.read_text(encoding="utf-8"))
-    queries = select_queries(spec["queries"], args.tier, args.only, args.limit)
+    try:
+        queries = select_queries(spec["queries"], args.tier, args.only, args.limit, args.exclude)
+    except ValueError as exc:  # an unknown --exclude id; fail before spending
+        raise SystemExit(str(exc)) from exc
     if not queries:
         raise SystemExit("no queries matched --tier/--only; nothing to run (and nothing spent)")
 
@@ -492,7 +546,9 @@ def main(argv: list[str]) -> int:
     judge_usage = UsageRecorder(window=10_000)
     judge = (
         None
-        if args.no_judge
+        # --route-only produces no answer to judge; building one would only spend money
+        # on a model that never gets called.
+        if args.no_judge or args.route_only
         else judge_lib.JudgeLLM(
             model_id=args.judge_model,
             api_key=settings.anthropic_api_key,
@@ -530,14 +586,24 @@ def main(argv: list[str]) -> int:
         # full run's -- and a subset JSON left lying around looks exactly like a
         # baseline unless it says otherwise.
         "subset": None
-        if not (args.tier or args.only or args.limit)
-        else {"tier": args.tier, "only": args.only, "limit": args.limit},
+        if not (args.tier or args.only or args.limit or args.exclude)
+        else {
+            "tier": args.tier,
+            "only": args.only,
+            "exclude": args.exclude,
+            "limit": args.limit,
+        },
+        # Same reason as `subset`, louder: a --route-only run answers nothing, so its
+        # latencies are zero and its judged axes absent. Left unlabelled in a JSON file
+        # it reads as a full run that scored nothing rather than one that measured
+        # routing on purpose.
+        "route_only": args.route_only,
         "n_queries": len(queries),
-        "n_chunks": count_chunks(settings.database_url) if settings.database_url else None,
+        "n_chunks": count_chunks(settings),
     }
     print("SETUP: " + json.dumps(config, ensure_ascii=False))
 
-    records, rows = evaluate(components, judge, queries, k)
+    records, rows = evaluate(components, judge, queries, k, args.route_only)
     summary = summarize(records)
     # Measured, not modelled: the token counts are exact, and only the per-million
     # rates in cost.PRICES are hand-maintained. Reported even on a run that errored

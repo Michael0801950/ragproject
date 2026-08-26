@@ -20,9 +20,21 @@ import industryiq.api.deps as deps
 
 @pytest.fixture(autouse=True)
 def _force_offline_providers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unset everything that would select a live backend for these tests."""
+    """Make these tests offline *by choice*, not by absence.
+
+    Unsetting is not enough, and this fixture has now been wrong twice in the same way.
+    First it claimed offline providers while ``.env`` set ``RAG_PROVIDER=anthropic``, so
+    three tests named ``..._runs_offline`` made real paid API calls. Then, once Milvus
+    became the default backend, unsetting ``DATABASE_URL`` stopped meaning "in-memory"
+    and started meaning "the live Milvus collection" -- these tests searched the real
+    1536-dim corpus with a 32-dim ``FakeEmbedder`` and failed on dimension mismatch.
+
+    So the backend is now *pinned* rather than un-set. Absence selects whatever the
+    default happens to be, and the default is production.
+    """
     for name in ("RAG_PROVIDER", "REDIS_URL", "DATABASE_URL", "ANTHROPIC_API_KEY"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VECTOR_BACKEND", "memory")
 
 
 def _clear_caches() -> None:

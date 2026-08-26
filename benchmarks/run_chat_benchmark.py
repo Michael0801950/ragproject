@@ -91,7 +91,6 @@ from industryiq.core.chat import (
 )
 from industryiq.core.embeddings import Embedder
 from industryiq.core.generation import GenerativeLLM
-from industryiq.core.pgvectorstore import PgVectorStore
 from industryiq.core.ratelimit import RateLimitObserver
 from industryiq.core.retrieval import (
     ContextExpander,
@@ -221,9 +220,10 @@ def build_store(settings: Settings, backend: str, dim: int) -> VectorStore:
             token=settings.milvus_token,
             index_type=settings.milvus_index_type,
         )
-    if not settings.database_url:
-        raise SystemExit("DATABASE_URL is not set (the live Postgres store to retrieve from).")
-    return PgVectorStore(settings.database_url, dim=dim)
+    raise SystemExit(
+        f"unknown --backend {backend!r}; Milvus is the only vector store "
+        "(pgvector was retired 2026-08-26)."
+    )
 
 
 def build_chat_service(
@@ -308,17 +308,20 @@ def chat_model_id(settings: Settings) -> str:
     )
 
 
-def count_chunks(dsn: str, table: str = "chunks") -> int | None:
-    """Corpus size in the live store, recorded as experiment setup. Best-effort:
-    returns None if the count fails (the run is unaffected)."""
-    import psycopg
+def count_chunks(settings: Settings, collection: str = "") -> int | None:
+    """Corpus size in the live store, recorded as experiment setup.
 
+    Best-effort: returns None if the count fails, so a telemetry problem never fails the
+    run carrying it. Reads Milvus, which is the store the run actually queries -- it used
+    to count the Postgres ``chunks`` table, which stops being written once ingests go
+    Milvus-only and would have quietly reported a stale corpus size.
+    """
     try:
-        with psycopg.connect(dsn) as conn, conn.cursor() as cur:
-            # table is a fixed constant, not user input -- mirrors PgVectorStore.
-            cur.execute(f"SELECT count(*) FROM {table}")
-            row = cur.fetchone()
-            return int(row[0]) if row else None
+        from pymilvus import MilvusClient
+
+        client = MilvusClient(uri=settings.milvus_uri, token=settings.milvus_token)
+        name = collection or settings.milvus_collection
+        return int(client.query(name, filter="", output_fields=["count(*)"])[0]["count(*)"])
     except Exception:
         return None
 
@@ -546,8 +549,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--queries", type=Path, default=DEFAULT_QUERIES)
     parser.add_argument(
         "--backend",
-        choices=["pgvector", "milvus"],
-        default="pgvector",
+        choices=["milvus"],
+        default="milvus",
         help="Which live vector store the chatbot retrieves from (default: pgvector).",
     )
     parser.add_argument(
@@ -655,8 +658,6 @@ def main(argv: list[str]) -> int:
         if args.min_chunk_chars is not None
         else settings.retrieval_min_chunk_chars
     )
-    if args.backend == "pgvector" and not settings.database_url:
-        raise SystemExit("DATABASE_URL is not set (the live Postgres store to retrieve from).")
 
     spec = json.loads(args.queries.read_text(encoding="utf-8"))
     queries = spec["queries"]
@@ -722,7 +723,7 @@ def main(argv: list[str]) -> int:
         "min_chunk_chars": min_chunk_chars,
         "queries_file": args.queries.name,
         "n_queries": len(queries),
-        "n_chunks": count_chunks(settings.database_url) if settings.database_url else None,
+        "n_chunks": count_chunks(settings),
     }
     print("SETUP: " + json.dumps(config, ensure_ascii=False))
 

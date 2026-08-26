@@ -12,35 +12,36 @@ def _clear_caches() -> None:
     deps.reset_caches()
 
 
-def test_get_chat_service_uses_in_memory_without_database_url(
+def test_get_chat_service_uses_in_memory_when_asked_for_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("RAG_PROVIDER", "fake")
+    monkeypatch.setenv("VECTOR_BACKEND", "memory")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     _clear_caches()
     assert isinstance(get_chat_service(), ChatService)
     _clear_caches()
 
 
-def test_get_chat_service_uses_postgres_when_database_url_set(
+def test_get_chat_service_stores_conversations_in_postgres(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    recorded: dict[str, object] = {}
+    """Postgres still owns *conversations* -- retiring pgvector was about vectors only.
 
-    class FakePgVector:
-        def __init__(self, dsn: str, dim: int) -> None:
-            recorded["vector_dsn"] = dsn
+    The vector half of this test went away with the pgvector store (2026-08-26); the
+    relational half is still load-bearing and is what this now pins.
+    """
+    recorded: dict[str, object] = {}
 
     class FakePgConversation:
         def __init__(self, dsn: str) -> None:
             recorded["conversation_dsn"] = dsn
 
     monkeypatch.setenv("RAG_PROVIDER", "fake")
+    monkeypatch.setenv("VECTOR_BACKEND", "memory")
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@host/db")
-    monkeypatch.setattr("industryiq.api.deps.PgVectorStore", FakePgVector)
     monkeypatch.setattr("industryiq.api.deps.PgConversationStore", FakePgConversation)
     _clear_caches()
     assert isinstance(get_chat_service(), ChatService)
-    assert recorded["vector_dsn"] == "postgresql://u:p@host/db"
     assert recorded["conversation_dsn"] == "postgresql://u:p@host/db"
     _clear_caches()

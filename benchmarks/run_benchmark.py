@@ -77,7 +77,6 @@ import textmatch
 
 from industryiq.config import Settings, get_settings
 from industryiq.core.embeddings import Embedder
-from industryiq.core.pgvectorstore import PgVectorStore
 from industryiq.core.retrieval import Reranker, SearchStrategyRouter
 from industryiq.core.vectorstore import Hit, SearchPlan, VectorStore
 
@@ -188,9 +187,10 @@ def build_store(settings: Settings, backend: str, dim: int) -> VectorStore:
             token=settings.milvus_token,
             index_type=settings.milvus_index_type,
         )
-    if not settings.database_url:
-        raise SystemExit("DATABASE_URL is not set (the live Postgres store to benchmark).")
-    return PgVectorStore(settings.database_url, dim=dim)
+    raise SystemExit(
+        f"unknown --backend {backend!r}; Milvus is the only vector store "
+        "(pgvector was retired 2026-08-26)."
+    )
 
 
 def build_corpus(embedder: Embedder, settings: Settings, backend: str) -> Corpus:
@@ -473,8 +473,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--queries", type=Path, default=DEFAULT_QUERIES)
     parser.add_argument(
         "--backend",
-        choices=["pgvector", "milvus"],
-        default="pgvector",
+        choices=["milvus"],
+        default="milvus",
         help="Which live vector store to benchmark (default: pgvector).",
     )
     parser.add_argument(

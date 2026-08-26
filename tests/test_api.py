@@ -61,32 +61,58 @@ def test_cors_allows_any_localhost_port() -> None:
     assert response.headers.get("access-control-allow-origin") == "http://localhost:5174"
 
 
-def test_get_pipeline_uses_in_memory_without_database_url(
+def test_get_pipeline_uses_in_memory_when_asked_for_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Offline is a value you set, not a variable you forget. Unsetting DATABASE_URL
+    # used to fall through to in-memory; since Milvus became the default it would
+    # fall through to the live collection instead.
     monkeypatch.setenv("RAG_PROVIDER", "fake")
+    monkeypatch.setenv("VECTOR_BACKEND", "memory")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     deps.reset_caches()
     assert isinstance(get_pipeline(), RagPipeline)
     deps.reset_caches()
 
 
-def test_get_pipeline_uses_pgvector_when_database_url_set(
+def test_get_pipeline_uses_milvus_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Milvus is the default, so an unconfigured backend must reach it -- not a fallback.
+
+    pgvector was retired 2026-08-26. Its danger was that it stayed the *code* default
+    long after Milvus became the real store, so a fresh clone and CI exercised the
+    legacy path while production ran the other one. This pins the default itself.
+    """
     recorded: dict[str, object] = {}
 
-    class FakePg:
-        def __init__(self, dsn: str, dim: int) -> None:
-            recorded["dsn"] = dsn
-            recorded["dim"] = dim
+    class FakeMilvus:
+        def __init__(self, uri: str, **kwargs: object) -> None:
+            recorded["uri"] = uri
+            recorded.update(kwargs)
 
     monkeypatch.setenv("RAG_PROVIDER", "fake")
-    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@host/db")
-    monkeypatch.setattr("industryiq.api.deps.PgVectorStore", FakePg)
+    monkeypatch.delenv("VECTOR_BACKEND", raising=False)
+    monkeypatch.setenv("MILVUS_URI", "http://milvus.example:19530")
+    # Patched at its source, not on ``deps``: the pymilvus import is deferred into
+    # _build_milvus_store so it loads only when Milvus is selected, which means the
+    # name never exists as a module attribute of deps.
+    monkeypatch.setattr(
+        "industryiq.core.milvusvectorstore.MilvusVectorStore", FakeMilvus, raising=True
+    )
     deps.reset_caches()
     assert isinstance(get_pipeline(), RagPipeline)
-    assert recorded["dsn"] == "postgresql://u:p@host/db"
+    assert recorded["uri"] == "http://milvus.example:19530"
+    deps.reset_caches()
+
+
+def test_get_pipeline_rejects_an_unknown_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A typo must not fall through to some other store."""
+    monkeypatch.setenv("RAG_PROVIDER", "fake")
+    monkeypatch.setenv("VECTOR_BACKEND", "pgvector")  # retired
+    deps.reset_caches()
+    with pytest.raises(ValueError, match="unknown VECTOR_BACKEND"):
+        get_pipeline()
     deps.reset_caches()
 
 

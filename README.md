@@ -316,7 +316,7 @@ docker compose ps         # see what's still running
 - Use `down` between sessions to free resources while **keeping** your ingested
   knowledge base and accounts.
 - Use `down -v` for a clean slate — e.g. when switching embedding providers, since a
-  384-dim local embedder and 1024-dim Bedrock Titan can't share one pgvector table.
+  384-dim local embedder and 1024-dim Bedrock Titan can't share one Milvus collection.
 
 > This section is **local only**. Deploying to / stopping / tearing down the **AWS**
 > environment is covered entirely in **[DEPLOY.md](DEPLOY.md)** (see its

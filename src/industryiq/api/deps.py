@@ -66,7 +66,6 @@ from industryiq.core.grounding import (
 from industryiq.core.ingestion import IngestionService, IngestStateStore
 from industryiq.core.ingestion.adapters.store_memory import InMemoryIngestStateStore
 from industryiq.core.ingestion.adapters.store_pg import PgIngestStateStore
-from industryiq.core.pgvectorstore import PgVectorStore
 from industryiq.core.pipeline import RagPipeline
 from industryiq.core.ratelimit import RateLimiter, RateLimitObserver
 from industryiq.core.retrieval import (
@@ -84,7 +83,7 @@ from industryiq.core.retrieval import (
     ThresholdFilter,
 )
 from industryiq.core.usage import UsageRecorder
-from industryiq.core.vectorstore import InMemoryVectorStore, MultiVectorStore, VectorStore
+from industryiq.core.vectorstore import InMemoryVectorStore, VectorStore
 
 
 def _build_ai_providers(settings: Settings) -> tuple[Embedder, GenerativeLLM]:
@@ -220,25 +219,29 @@ def _build_vector_store(settings: Settings, dim: int) -> VectorStore:
     """Choose the vector store: Milvus, both (fan-out), persistent Postgres, or
     in-memory (default).
 
-    ``VECTOR_BACKEND=milvus`` routes the live app to Milvus; ``=both`` fans writes
-    out to *both* pgvector and Milvus (one ingest loads both for a like-for-like
-    benchmark, reads served from pgvector -- see :class:`MultiVectorStore`);
-    otherwise the store is Postgres+pgvector when ``DATABASE_URL`` is set, else
-    in-memory. pgvector is deliberately kept available so it can be benchmarked
-    against Milvus.
+    **Milvus is the vector store.** ``=memory`` is the in-process store, which is what
+    the offline test suite must ask for by name.
+
+    pgvector was retired 2026-08-26. It had been the code default long after Milvus
+    became the real backend, which is corrosive in a specific way: the default is what a
+    fresh clone, CI, and every test that forgets to override it actually run, so the
+    legacy path kept being the one under test while production ran the other one.
+
+    **``memory`` is explicit on purpose.** It used to be reachable only by *absence* --
+    leave ``DATABASE_URL`` unset and the chain fell through to it -- so a test was
+    offline because of something it did not do. Under a Milvus default that same absence
+    routes to the *live collection* instead: found 2026-08-26, when `test_agents_wiring`
+    searched the real 1536-dim corpus with a 32-dim ``FakeEmbedder``. A test is only
+    offline if something *makes* it offline, so offline is now a value you set.
     """
+    if settings.vector_backend == "memory":
+        return InMemoryVectorStore()
     if settings.vector_backend == "milvus":
         return _build_milvus_store(settings, dim)
-    if settings.vector_backend == "both":
-        if not settings.database_url:
-            raise ValueError("VECTOR_BACKEND=both requires DATABASE_URL (for the pgvector leg)")
-        # pgvector first => it is the read/primary backend; Milvus is write-only here.
-        return MultiVectorStore(
-            [PgVectorStore(settings.database_url, dim=dim), _build_milvus_store(settings, dim)]
-        )
-    if settings.database_url:
-        return PgVectorStore(settings.database_url, dim=dim)
-    return InMemoryVectorStore()
+    raise ValueError(
+        f"unknown VECTOR_BACKEND={settings.vector_backend!r}; expected 'milvus' or 'memory'. "
+        "(pgvector and the 'both' fan-out were retired 2026-08-26.)"
+    )
 
 
 def _build_conversation_store(settings: Settings) -> ConversationStore:

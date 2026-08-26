@@ -1,16 +1,19 @@
 # Benchmarks
 
-Two complementary benchmarks over the **same** gold query set (`queries.json`):
+Three benchmarks, each scoring a different layer:
 
-1. **Retrieval** (`run_benchmark.py`) — *did RAG surface the right chunks?* No LLM,
-   cheap and deterministic. Covered first, below.
-2. **Chat generation** (`run_chat_benchmark.py`) — *given the chunks it retrieved,
-   how good is the chatbot's answer?* An independent LLM judges each answer against
-   the retrieved context. Covered in [Chat generation benchmark](#chat-generation-benchmark-llm-as-judge).
+1. **Retrieval** (`run_benchmark.py`, over `queries.json`) — *did RAG surface the right
+   chunks?* No LLM, cheap and deterministic. Covered first, below.
+2. **Chat generation** (`run_chat_benchmark.py`, over `queries.json`) — *given the chunks it
+   retrieved, how good is the chatbot's answer?* An independent LLM judges each answer
+   against the retrieved context. See [Chat generation benchmark](#chat-generation-benchmark-llm-as-judge).
+3. **Multi-agent tiering** (`run_agent_benchmark.py`, over `agent_queries.json`) — *did the
+   turn go down the right path at all, and what did that cost?* Drives the real 3-way
+   router and the per-tier answer path. See [Multi-agent tiering benchmark](#multi-agent-tiering-benchmark).
 
-They split cleanly: the first scores the *retriever*, the second scores the
-*chatbot* by driving the real `ChatService` — a fixed yardstick to run before and
-after a backend change (e.g. adding query rewriting).
+The first scores the *retriever*, the second the *chatbot*, the third the *routing and
+orchestration* around both. Only the third can catch a turn that was answered well on the
+wrong tier — which is what makes it the expensive one, and the one with the cost controls.
 
 ## RAG retrieval benchmark
 
@@ -301,3 +304,188 @@ metrics below; `rows` is the per-query detail (scores + the judge's rationale).
   benchmark faithful.
 - Each question runs **single-turn** (no history), so follow-up condensing isn't
   exercised — this measures one-shot answering.
+
+---
+
+# Multi-agent tiering benchmark
+
+`run_agent_benchmark.py` over `agent_queries.json`. Every other benchmark assumes the turn
+already took the right path; this one tests that assumption. It runs the real `LlmRouter`,
+scores the tier it chose against `expected_tier`, then answers on that tier and grades the
+answer where ground truth exists.
+
+**It is the paid one, and the only one that can cost real money by accident.** A full run is
+about $6 and the complex tier is most of it — one complex turn is a planner call, a fan-out
+of subtask calls, possibly several web searches, and a synthesis. Read the cost controls
+below before running it.
+
+## The query set
+
+| field | meaning |
+|---|---|
+| `id` | stable identifier; `--only` and `--exclude` select on it |
+| `query` | what the router and the answer path actually receive |
+| `expected_tier` | `simple` (no lookup) · `retrieve` (one KB lookup) · `complex` (decompose into a plan) |
+| `gold_needles` | *optional.* Verbatim corpus phrases. Present ⇒ the answer is graded |
+
+23 queries: 3 simple, 7 retrieve, 13 complex. **12 carry `gold_needles`** (5 retrieve,
+7 complex).
+
+Two things about that split are deliberate:
+
+- **The complex tier was ungraded until 2026-08-26.** It is ~80% of a run's spend and
+  carried zero needles, so most of what a run paid for produced no judged evidence.
+  Seven complex queries now carry the figures their comparison must rest on.
+- **The three `probe-current-*` queries carry no needles on purpose.** They are
+  single-lookup questions about current events the corpus *cannot* answer, and they exist
+  because the set previously had no example of the case the web-search router cue defends —
+  which made deleting that cue score a perfect 20/20. They are scored on **routing only** —
+  they contribute to `routing_accuracy` and `complex_recall` but never to the judge axes —
+  and they stay in the paid baseline for that signal (see [the baseline
+  recipe](#the-paid-baseline-recipe)).
+
+## Authoring a gold needle
+
+A needle is a verbatim phrase from the corpus that a correct answer must contain. It does two
+jobs: it decides `rag_hit` (did retrieval surface the chunk?) and it is the reference answer
+handed to the judge. **A bad needle makes the gate lie in both.**
+
+The procedure, which is worth following literally:
+
+1. **Find the sentence that answers the query**, using the app's own retrieval rather than
+   grepping — that way you anchor to a chunk the retriever can actually reach.
+2. **Copy a distinctive phrase verbatim**, including the number. Matching is
+   parser-tolerant (`textmatch.normalize`), so whitespace and punctuation drift is fine,
+   but a *reworded* sentence will not match, by design.
+3. **Count how many chunks contain it.** This is the step people skip, and it needs no
+   provider — just the corpus:
+
+   ```python
+   # python - <<'PY'   (needs DATABASE_URL; no API key, no cost)
+   import sys, psycopg
+   sys.path.insert(0, "benchmarks")
+   import textmatch
+   from industryiq.config import get_settings
+
+   NEEDLES = ["incidents rose to 233 in 2024", "USD 975 billion"]   # candidates
+   with psycopg.connect(get_settings().database_url) as c:
+       rows = c.execute("SELECT metadata->>'title', metadata->>'text' FROM chunks").fetchall()
+   norm = [(t, textmatch.normalize(x or "")) for t, x in rows]
+   for n in NEEDLES:
+       hits = [t for t, x in norm if textmatch.normalize(n) in x]
+       print(f"{len(hits):>5} chunks  {n!r}  first: {hits[0] if hits else 'NO MATCH'}")
+   PY
+   ```
+
+   **Under ~12 chunks, and the first match is the document that answers the query** — that
+   is a good needle. Hundreds means it will match noise; zero means it never resolves and
+   the query silently stops being graded.
+
+**Why step 3 exists.** The needle for `retrieve-ai-incidents` was the bare string `233`. It
+matched **228 of 38,434 chunks** — page numbers, table cells, and, ranked above the real
+answer, the line number in `Appendix I. State of AI Incident Tracking and Disclosure 233`
+from a NIST document. So `rag_hit` on one of only three graded queries could pass on a chunk
+about nothing at all. It is now anchored to `incidents rose to 233 in 2024` (3 chunks) plus
+`56.4% increase` (5 chunks).
+
+**Do not force a needle.** `retrieve-healthcare-adoption` and `retrieve-agriculture-market`
+are deliberately ungraded: the corpus has no crisp figure for either, and the near-misses
+(a KPMG "keeping pace with AI development" stat, an India-specific agritech number) answer a
+different question than the one asked. An ungraded query is visible; a wrong needle is not.
+
+## Cost controls
+
+Four flags, in the order they apply. All are recorded under `subset` in the run config, so a
+narrowed run can never be mistaken for a baseline.
+
+| flag | effect | typo behaviour |
+|---|---|---|
+| `--tier simple,retrieve` | keep only these `expected_tier` values | selects nothing → exits **before spending** |
+| `--only id,id` | keep only these ids | selects nothing → exits **before spending** |
+| `--exclude id,id` | drop these ids (ad-hoc; **not** for baselines) | **raises** — see below |
+| `--limit N` | first N after the above | — |
+| `--route-only` | route every query, answer none | — |
+
+**`--exclude` is the one that fails loudly**, and the asymmetry is the point: a typo in
+`--only` selects nothing so the run exits having spent nothing, while a typo in `--exclude`
+would exclude nothing and spend *more* than you asked. The failure modes point opposite
+ways, so only one of them can be allowed to pass quietly. Validation happens before any
+provider is constructed.
+
+## Routing drift alarm (`--route-only`)
+
+`chat_kb_description` is a **routing input**: `build_route_prompt` opens with "The
+knowledge base contains {kb_description}", and the router decides from that sentence
+whether the corpus can answer a question — before anything is retrieved. When the string
+under-sells the corpus, good single lookups escalate to the planner tier, which costs
+~20x more and answers them *worse*. That is not hypothetical: it happened, it cost two
+`retrieve` queries their answers (1/1 groundedness, 99s and 39s), and it survived **two
+paid baseline runs** reading as a quality problem rather than a routing one. Fixed
+2026-08-25 in `e253f60`.
+
+The fix widened one config string. It did not remove the standing tax: every new *kind*
+of fact the corpus gains needs someone to remember that string, and forgetting is
+silent. This mode is the alarm for that.
+
+```bash
+# ~$0.01-0.11: one router call per query, no retrieval, no planning, no judge.
+python benchmarks/run_agent_benchmark.py --route-only \
+    --gate --thresholds benchmarks/thresholds_routing.json
+```
+
+**Why these thresholds** (`thresholds_routing.json`, which is pure JSON because
+`Thresholds.from_mapping` rejects unknown keys — including a `_comment`):
+
+- Every judge axis is explicitly `null`. `--route-only` answers nothing, so there is
+  nothing to judge, and P0-4's gate **fails a gated axis the run never reported**. The
+  opt-out has to be written down rather than left absent.
+- `routing_accuracy: 1.0`, not a hair under it. The gate fails on `observed < floor`, and
+  one mis-route out of the 20 labelled queries scores exactly **0.95** — so a 0.95 floor
+  passes the single escalation this alarm exists to catch. Measured 2026-08-25: the
+  widened description scores 20/20 (simple 3/3, retrieve 7/7, complex 10/10) for
+  **$0.02**, so the floor has no slack by design. A flaky trip costs two cents to re-run;
+  a silent one cost two paid baselines.
+- `complex_recall: 1.0` guards the mirror image. A description broad enough that nothing
+  ever escalates would score perfect `routing_accuracy` while quietly deleting the
+  web-search tier. Optimising against one number alone is how the 2026-08-25
+  investigation nearly shipped "remove the P1-10 cue", which scored a perfect 20/20 by
+  deleting a working feature.
+
+## The paid baseline recipe
+
+Run the **whole set**, probes included:
+
+```bash
+python benchmarks/run_agent_benchmark.py \
+    --grounding deterministic --label baseline \
+    --out documentation/agent-baseline-<date>.json
+```
+
+All 23 queries, roughly $7. **Do not narrow a baseline** — not with `--tier`, not with
+`--exclude`. A narrowed run is a diagnostic, and the gate agrees: a subset that omits the
+complex tier reports `complex_recall: null`, which P0-4 fails by design.
+
+**Why the probes stay in, despite carrying no `gold_needles`.** The first version of this
+recipe excluded them, on the reasoning that they drive the full plan → web-search →
+synthesis path for no judged evidence. That saves roughly **$1.20 of ~$7 (~16%)** — and
+costs two things worth more than that:
+
+- **One denominator.** `routing_accuracy` over 20 queries and `routing_accuracy` over 23 are
+  different numbers wearing the same name. A baseline that omits the probes cannot be
+  compared against the `--route-only` alarm that includes them, and someone will eventually
+  compare them anyway.
+- **The regression guard, in the run that matters.** The probes exist because the set had no
+  example of the case the web-search cue defends — which is how deleting that cue once scored
+  a perfect 20/20. Dropping them from the paid run puts the guard everywhere except the
+  measurement people actually cite.
+
+The honest cost of including them is **reproducibility noise**: *"What did Nvidia announce
+last week?"* has an answer that changes weekly, so those three queries' latency, fan-out and
+search counts drift run to run for reasons that are not about this system. That noise lands
+only on three unjudged queries, and it is the cheaper of the two problems.
+
+**Run it after any ingest that adds a new kind of report**, and after any edit to
+`chat_kb_description`. Pair it with `scripts/kb_description.py`, which checks the other
+direction — that every fact kind the description *claims* is actually backed by the
+corpus. Between them: the tool catches over-claiming, this catches omission. Neither
+replaces P1-11, which removes the guess from the decision path altogether.

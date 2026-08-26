@@ -36,15 +36,14 @@ load_dotenv()
 # So: when the corpus gains a kind of fact, add it here. An under-described corpus does
 # not degrade gracefully -- it silently escalates good lookups to the expensive tier.
 _DEFAULT_KB_DESCRIPTION = (
-    "industry and market-research reports across five sectors -- artificial "
-    "intelligence, finance and banking, healthcare, agriculture, and semiconductors "
-    "-- published mainly 2019-2025 by management consultancies (e.g. McKinsey, BCG, "
-    "Bain, Deloitte, EY), industry associations, academic and think-tank groups "
-    "(e.g. Stanford HAI, WEF), and government and regulatory bodies (e.g. FDIC, the "
-    "Federal Reserve, IMF); the reports are dense with market sizes, forecasts, "
-    "investment and adoption figures, financial statistics, technical and compute "
-    "benchmarks (e.g. training compute, hardware-equivalent capacity), safety and "
-    "incident counts, workforce and skills data, and policy and regulation tallies"
+    "210 industry and market-research reports (38,434 indexed passages) across 5 sectors -- "
+    "AI (44%), Finance (34%), Healthcare (9%), Agriculture (8%) and Semiconductor (5%), "
+    "published mostly 2020-2026, by government (53%), academic (16%), association (11%), "
+    "consultancy (10%) and company (8%) publishers, the largest of 52 sources being imf.org, "
+    "hai.stanford.edu, federalreserve.gov, fdic.gov and rand.org; the reports are dense with "
+    "market sizes, forecasts, investment and adoption figures, financial statistics, "
+    "technical and compute benchmarks, safety and incident counts, workforce and skills data "
+    "and policy and regulation tallies"
 )
 
 
@@ -119,9 +118,20 @@ class Settings:
     # (Supervisor + worker queue -- needs workers + Redis running).
     chat_agent_executor: str = "local"
 
-    # Which vector store to use: "pgvector" (Postgres, the default) or "milvus".
-    # pgvector is kept for benchmarking; "milvus" routes the live app to Milvus.
-    vector_backend: str = "pgvector"
+    # Which vector store to use.
+    #   "milvus" -- the vector store (default)
+    #   "memory" -- in-process, no server. What the offline test suite must ask for.
+    #
+    # pgvector and the "both" fan-out were retired 2026-08-26. pgvector had remained the
+    # *code* default long after Milvus became the real backend, so a fresh clone, CI, and
+    # any test that forgot to override it exercised the legacy path while production ran
+    # the other one.
+    #
+    # "memory" is explicit on purpose: it used to be reachable only by *absence* (unset
+    # DATABASE_URL and the builder fell through to it), which under a Milvus default
+    # routes to the live collection instead. A test is only offline if something makes
+    # it offline.
+    vector_backend: str = "milvus"
     # Milvus standalone connection (used when vector_backend == "milvus").
     milvus_uri: str = "http://localhost:19530"
     milvus_token: str | None = None
@@ -339,7 +349,7 @@ def get_settings() -> Settings:
         agent_web_search_max_uses=int(os.getenv("AGENT_WEB_SEARCH_MAX_USES", "5")),
         agent_failure_mode=os.getenv("AGENT_FAILURE_MODE", "off"),
         chat_agent_executor=os.getenv("CHAT_AGENT_EXECUTOR", "local"),
-        vector_backend=os.getenv("VECTOR_BACKEND", "pgvector"),
+        vector_backend=os.getenv("VECTOR_BACKEND", "milvus"),
         pdf_parser=os.getenv("PDF_PARSER", "docling"),
         pdf_hybrid_recovery=_env_bool("PDF_HYBRID_RECOVERY", True),
         docling_ocr=_env_bool("DOCLING_OCR", True),
