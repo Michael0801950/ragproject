@@ -1,0 +1,9 @@
+{
+  "routing_accuracy": 1.0,
+  "complex_recall": 1.0,
+  "correctness": null,
+  "groundedness": null,
+  "citation": null,
+  "rag_hit_rate": null,
+  "max_errors": 0
+}

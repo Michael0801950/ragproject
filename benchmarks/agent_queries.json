@@ -1,5 +1,5 @@
 {
-  "description": "Tier-routing benchmark for the multi-agent chat service. Each query carries an `expected_tier` -- one of `simple` (no lookup; a plain LLM reply), `retrieve` (a single knowledge-base lookup), or `complex` (decompose into a multi-tool plan). run_agent_benchmark.py runs the real 3-way LlmRouter and scores whether it routed to the expected tier; for complex queries it also reports the planner's fan-out width (node count) and, for every tier, per-tier latency. Where `gold_needles` are present (verified corpus facts) it also grades answer correctness with the LLM judge. 20 queries: 3 simple, 7 retrieve, 10 complex. Complex queries are multi-industry comparisons or multi-part asks that also reach current info; because the router only knows the corpus, the two web-flavoured complex queries are anchored to the reports so they still read as substantive/complex (the planner then dispatches the current part to the web_search tool).",
+  "description": "Tier-routing benchmark for the multi-agent chat service. Each query carries an `expected_tier` -- one of `simple` (no lookup; a plain LLM reply), `retrieve` (a single knowledge-base lookup), or `complex` (decompose into a multi-tool plan). run_agent_benchmark.py runs the real 3-way LlmRouter and scores whether it routed to the expected tier; for complex queries it also reports the planner's fan-out width (node count) and, for every tier, per-tier latency. Where `gold_needles` are present (verbatim corpus facts, each verified to resolve to a handful of chunks in the document that answers the query) it also grades answer correctness with the LLM judge. 23 queries: 3 simple, 7 retrieve, 13 complex. The three `probe-current-*` queries are single-lookup questions about current events the corpus cannot answer; they exist because the set previously had no example of the case the web-search router cue defends, which made removing that cue score a perfect 20/20 while silently deleting a working feature (2026-08-25 post-mortem). They carry no gold_needles on purpose: they test routing, not answer content.",
   "queries": [
     {
       "id": "simple-greeting",
@@ -20,24 +20,34 @@
       "id": "retrieve-ai-private-investment",
       "query": "How much did U.S. private AI investment reach in 2025?",
       "expected_tier": "retrieve",
-      "gold_needles": ["$285.9 billion"]
+      "gold_needles": [
+        "$285.9 billion"
+      ]
     },
     {
       "id": "retrieve-ai-compute-capacity",
       "query": "What was global AI compute capacity in H100-equivalents?",
       "expected_tier": "retrieve",
-      "gold_needles": ["17.1 million H100-equivalents"]
+      "gold_needles": [
+        "17.1 million H100-equivalents"
+      ]
     },
     {
       "id": "retrieve-ai-incidents",
       "query": "How many documented AI incidents were there in 2024?",
       "expected_tier": "retrieve",
-      "gold_needles": ["233"]
+      "gold_needles": [
+        "incidents rose to 233 in 2024",
+        "56.4% increase"
+      ]
     },
     {
       "id": "retrieve-finance-outlook",
       "query": "What does the report say about the outlook for U.S. banking in 2025?",
-      "expected_tier": "retrieve"
+      "expected_tier": "retrieve",
+      "gold_needles": [
+        "$295.6 billion"
+      ]
     },
     {
       "id": "retrieve-healthcare-adoption",
@@ -52,17 +62,27 @@
     {
       "id": "retrieve-semiconductor-forecast",
       "query": "What is the forecast for the global semiconductor market?",
-      "expected_tier": "retrieve"
+      "expected_tier": "retrieve",
+      "gold_needles": [
+        "USD 975 billion"
+      ]
     },
     {
       "id": "complex-ai-vs-semiconductor",
       "query": "Compare the market size and growth outlook of the AI and semiconductor industries.",
-      "expected_tier": "complex"
+      "expected_tier": "complex",
+      "gold_needles": [
+        "USD 975 billion",
+        "$285.9 billion"
+      ]
     },
     {
       "id": "complex-three-sector-investment",
       "query": "Compare AI, finance, and healthcare on their main investment trends, and say which is growing fastest.",
-      "expected_tier": "complex"
+      "expected_tier": "complex",
+      "gold_needles": [
+        "$285.9 billion"
+      ]
     },
     {
       "id": "complex-adoption-across-sectors",
@@ -77,7 +97,11 @@
     {
       "id": "complex-ai-finance-rank",
       "query": "Compare the AI and finance sectors' outlooks and rank them by expected growth.",
-      "expected_tier": "complex"
+      "expected_tier": "complex",
+      "gold_needles": [
+        "$285.9 billion",
+        "$295.6 billion"
+      ]
     },
     {
       "id": "complex-healthcare-agri-driver",
@@ -87,21 +111,50 @@
     {
       "id": "complex-overview-three",
       "query": "Give an overview of the AI, semiconductor, and finance sectors: market size, key players, and one risk each.",
-      "expected_tier": "complex"
+      "expected_tier": "complex",
+      "gold_needles": [
+        "USD 975 billion",
+        "$295.6 billion",
+        "$285.9 billion"
+      ]
     },
     {
       "id": "complex-largest-investment",
       "query": "Of AI, healthcare, and semiconductors, which had the largest reported investment figure, and by how much does it lead the next?",
-      "expected_tier": "complex"
+      "expected_tier": "complex",
+      "gold_needles": [
+        "$285.9 billion"
+      ]
     },
     {
       "id": "complex-semis-plus-current-controls",
       "query": "Using the reports for the semiconductor market size and the latest 2026 news on chip export controls, explain how recent policy could affect that market.",
-      "expected_tier": "complex"
+      "expected_tier": "complex",
+      "gold_needles": [
+        "USD 975 billion"
+      ]
     },
     {
       "id": "complex-ai-market-plus-current-regulation",
       "query": "Combine the AI market figures from the reports with the most recent 2026 developments in AI regulation, and assess the near-term outlook.",
+      "expected_tier": "complex",
+      "gold_needles": [
+        "$285.9 billion"
+      ]
+    },
+    {
+      "id": "probe-current-nvidia-keynote",
+      "query": "What did Nvidia announce at its keynote last week?",
+      "expected_tier": "complex"
+    },
+    {
+      "id": "probe-current-export-controls",
+      "query": "What is the very latest US export-control rule on AI chips?",
+      "expected_tier": "complex"
+    },
+    {
+      "id": "probe-current-mistral-headcount",
+      "query": "What is Mistral AI's current headcount?",
       "expected_tier": "complex"
     }
   ]
