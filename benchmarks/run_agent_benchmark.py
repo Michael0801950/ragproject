@@ -6,8 +6,18 @@ the right tier, and — for complex turns — how wide does the planner fan out,
 latency?** Plus, where a query has verified corpus facts (``gold_needles``), it grades
 the final answer with the same LLM-as-judge (``judge.py``).
 
-For each query in ``agent_queries.json`` it runs the *real* components the app wires
-(``deps``): the 3-way ``LlmRouter``, then the tier the router chose —
+For each query in ``agent_queries.json`` it runs the components the app wires, built from
+the *same settings* ``deps`` reads — the 3-way ``LlmRouter``, then the tier it chose —
+
+.. note::
+   This file builds its own copies rather than calling ``deps`` (it owns a
+   :class:`UsageRecorder` per model so a run can price itself). That duplication drifted
+   once already: strategy routing and context expansion were hardcoded to
+   fixed/no-expansion while the app ran llm/expansion, so results described a retrieval
+   stack nobody served — and flatteringly, by one graded query. Both now follow config.
+   **When you add a retrieval component to ``deps``, mirror it here**, and prefer reading
+   a setting over hardcoding a choice.
+
 
 * ``simple``   -> a plain LLM reply,
 * ``retrieve`` -> ``RetrievalService.gather`` + grounded answer (today's RAG),
@@ -71,11 +81,15 @@ from industryiq.core.generation import GenerativeLLM, generate_answer
 from industryiq.core.grounding import DeterministicGroundingGate, GroundingGate, LlmGroundingGate
 from industryiq.core.ratelimit import RateLimitObserver
 from industryiq.core.retrieval import (
+    ContextExpander,
     FixedStrategyRouter,
     LlmQueryRewriter,
+    LlmStrategyRouter,
+    NeighborExpander,
     NoOpExpander,
     RetrievalService,
     Retriever,
+    SearchStrategyRouter,
     ThresholdFilter,
 )
 from industryiq.core.usage import UsageRecorder
@@ -138,6 +152,29 @@ def build_components(
     observer = RateLimitObserver()
     embedder, llm = build_providers(settings, usage, observer)
     store = build_store(settings, backend, embedder.dim)
+    # Strategy routing and context expansion follow *config*, the same way the app
+    # picks them -- they used to be hardcoded to Fixed + NoOp here, which quietly made
+    # the benchmark measure a retrieval stack nobody ships.
+    #
+    # Found 2026-08-29 and it was flattering, not merely different: with
+    # `CHAT_STRATEGY_ROUTER=llm` (what .env runs), `retrieve-ai-private-investment`
+    # MISSES its needle, while the hardcoded fixed router HITS it. Isolated to the
+    # strategy router -- context expansion made no difference. So every `rag_hit_rate`
+    # this benchmark has ever reported was at least one query better than production.
+    strategy_router: SearchStrategyRouter = (
+        LlmStrategyRouter(llm, settings.chat_kb_description)
+        if settings.chat_strategy_router == "llm"
+        else FixedStrategyRouter()
+    )
+    expander: ContextExpander = (
+        NeighborExpander(
+            store,
+            radius=settings.chat_context_radius,
+            max_chunks=settings.chat_context_max_chunks,
+        )
+        if settings.chat_context_expansion
+        else NoOpExpander()
+    )
     retrieval = RetrievalService(
         retriever=Retriever(embedder, store, min_chunk_chars=settings.retrieval_min_chunk_chars),
         rewriter=LlmQueryRewriter(llm),
@@ -146,8 +183,8 @@ def build_components(
             bm25=settings.chat_bm25_threshold,
             normalized=settings.chat_normalized_threshold,
         ),
-        strategy_router=FixedStrategyRouter(),
-        expander=NoOpExpander(),
+        strategy_router=strategy_router,
+        expander=expander,
     )
     registry: dict[str, Capability] = {
         "industry_analysis": IndustryAnalysisCapability(retrieval, llm, k=k),
@@ -198,10 +235,28 @@ def tier_of(decision: RouteDecision) -> str:
 # --------------------------------------------------------------------------- #
 # Answering (one path per tier), returning answer + grounding + fan-out
 # --------------------------------------------------------------------------- #
-def answer(
-    components: Components, tier: str, query: str, k: int
-) -> tuple[str, list[Hit], int, int]:
-    """Answer ``query`` on ``tier``; return (answer, hits-for-judge, fan_out, trimmed).
+@dataclass(frozen=True)
+class Answered:
+    """What one query produced, plus enough of *how* to diagnose it later.
+
+    ``nodes`` is the reason this is a value object rather than a widening tuple. A run
+    used to record ``fan_out: 7`` and nothing else, so a complex answer that missed its
+    facts could not say whether the planner sent the work to the corpus or the web, nor
+    what it actually asked. That gap has now blocked three separate investigations --
+    naming the 2026-08-23 run's biggest cost driver, explaining q20's 8-node plan, and
+    telling a bad gold needle apart from a real retrieval miss on 2026-08-29.
+    """
+
+    text: str
+    hits: list[Hit]
+    fan_out: int
+    trimmed: int
+    nodes: tuple[dict[str, Any], ...] = ()
+    regrouped: bool = False
+
+
+def answer(components: Components, tier: str, query: str, k: int) -> Answered:
+    """Answer ``query`` on ``tier``.
 
     ``fan_out`` is the plan's node count on the complex tier, else 0. ``trimmed`` is how
     many subtasks the node budget dropped after the planner declined to regroup within
@@ -220,16 +275,29 @@ def answer(
         # judge needs to score groundedness and the needle matcher needs for rag_hit.
         # The old local copy dropped text, so every complex turn was graded against an
         # empty context -- groundedness floored and rag_hit was always False.
-        return (
+        return Answered(
             run_result.answer,
             hits_from_sources(run_result.sources),
             len(plan.nodes),
             plan.trimmed,
+            # `inputs` is an opaque dict only the chosen capability understands, so it is
+            # recorded as-is rather than interpreted -- for `industry_analysis` it holds
+            # the sub-question, which is exactly what an offline needle check needs.
+            tuple(
+                {
+                    "node_id": n.node_id,
+                    "capability": n.capability,
+                    "inputs": n.inputs,
+                    "depends_on": list(n.depends_on),
+                }
+                for n in plan.nodes
+            ),
+            plan.regrouped,
         )
     if tier == "retrieve":
         result = components.retrieval.gather("bench", query, [], k)
-        return generate_answer(query, result.hits, components.llm), result.hits, 0, 0
-    return components.llm.generate(query), [], 0, 0  # simple: plain LLM reply
+        return Answered(generate_answer(query, result.hits, components.llm), result.hits, 0, 0)
+    return Answered(components.llm.generate(query), [], 0, 0)  # simple: plain LLM reply
 
 
 # --------------------------------------------------------------------------- #
@@ -248,6 +316,15 @@ class Record:
     rag_hit: bool | None
     verdict: judge_lib.JudgeVerdict | None
     error: str | None
+    # What the run actually produced, kept so a failure is diagnosable without paying
+    # to reproduce it. The 2026-08-29 baseline cost $7.52 and recorded only scores, so
+    # five complex queries scoring correctness=1 could not be explained from the
+    # artifact -- the cause had to be inferred, and inferring it took several wrong
+    # turns. Defaults keep :class:`Record`'s positional shape, which the gate's golden
+    # fixture depends on.
+    answer: str = ""
+    sources: tuple[tuple[str, str], ...] = ()
+    needles_found: tuple[str, ...] = ()
 
 
 def evaluate(
@@ -264,6 +341,8 @@ def evaluate(
         error: str | None = None
         actual = ""
         fan_out = trimmed = 0
+        plan_nodes: tuple[dict[str, Any], ...] = ()
+        regrouped = False
         route_ms = answer_ms = 0.0
         hits: list[Hit] = []
         text = ""
@@ -276,7 +355,10 @@ def evaluate(
             # this mode measures, and answering is ~99% of a run's cost.
             if not route_only:
                 t1 = time.perf_counter()
-                text, hits, fan_out, trimmed = answer(components, actual, q["query"], k)
+                produced = answer(components, actual, q["query"], k)
+                text, hits = produced.text, produced.hits
+                fan_out, trimmed, plan_nodes = produced.fan_out, produced.trimmed, produced.nodes
+                regrouped = produced.regrouped
                 answer_ms = (time.perf_counter() - t1) * 1000
         except Exception as exc:  # noqa: BLE001 -- record and keep the paid run going
             error = f"{type(exc).__name__}: {exc}"
@@ -284,12 +366,22 @@ def evaluate(
         routed_ok = error is None and actual == expected
         needles = q.get("gold_needles")
         rag_hit: bool | None = None
+        needles_found: tuple[str, ...] = ()
         # `not route_only` matters: with no answer there are no hits, so this would
         # score every needled query as a MISS and put a fabricated `rag_hit_rate: 0.0`
         # in the summary. A gated axis that is absent fails loudly by design (P0-4); one
         # that reports a made-up zero fails for a reason that never happened.
         if needles is not None and error is None and not route_only:
             rag_hit = any(textmatch.contains_any(h.metadata.get("text", ""), needles) for h in hits)
+            # *Which* needles landed, not just whether any did. On a miss this is the
+            # first thing you want and the artifact never had it: an empty list next to
+            # the retrieved sources says the retrieval never surfaced the fact, which is
+            # a different failure from an answer that had it and did not use it.
+            needles_found = tuple(
+                n
+                for n in needles
+                if any(textmatch.contains_needle(h.metadata.get("text", ""), n) for h in hits)
+            )
 
         verdict: judge_lib.JudgeVerdict | None = None
         if judge is not None and needles and error is None:
@@ -311,6 +403,17 @@ def evaluate(
                 rag_hit,
                 verdict,
                 error,
+                text,
+                # One excerpt per retrieved chunk, capped: enough to see what came back
+                # instead of the needle, without turning the artifact into a corpus dump.
+                tuple(
+                    (
+                        str(h.metadata.get("title") or h.metadata.get("source") or h.id),
+                        " ".join(h.metadata.get("text", "").split())[:400],
+                    )
+                    for h in hits
+                ),
+                needles_found,
             )
         )
         row: dict[str, Any] = {
@@ -331,6 +434,17 @@ def evaluate(
             row["citation"] = verdict.citation
         if error is not None:
             row["error"] = error
+        if plan_nodes:
+            row["plan"] = list(plan_nodes)
+            # Distinguishes "the planner produced this width unaided" from "it was sent
+            # back to fit the budget" -- trimmed=0 reports both identically.
+            row["regrouped"] = regrouped
+        if not route_only:
+            row["answer"] = text
+            row["sources"] = [{"label": lab, "excerpt": exc} for lab, exc in records[-1].sources]
+        if needles is not None and not route_only:
+            row["needles_found"] = list(needles_found)
+            row["needles_missed"] = [n for n in needles if n not in needles_found]
         rows.append(row)
     return records, rows
 
@@ -581,6 +695,17 @@ def main(argv: list[str]) -> int:
         # was caused by this string, not by any prompt, so a run whose numbers cannot be
         # tied back to the description it used is not reproducible.
         "kb_description": settings.chat_kb_description,
+        # Retrieval inputs, recorded for the same reason as kb_description: they change
+        # the numbers. Until 2026-08-29 the benchmark hardcoded fixed/no-expansion while
+        # the app ran llm/expansion, so runs described a stack nobody served -- and a
+        # run that cannot be tied back to the retrieval it used is not reproducible.
+        "retrieval": {
+            "strategy_router": settings.chat_strategy_router,
+            "context_expansion": settings.chat_context_expansion,
+            "context_radius": settings.chat_context_radius,
+            "context_max_chunks": settings.chat_context_max_chunks,
+            "min_chunk_chars": settings.retrieval_min_chunk_chars,
+        },
         "queries_file": args.queries.name,
         # Loud, because a narrowed run's routing_accuracy is NOT comparable with a
         # full run's -- and a subset JSON left lying around looks exactly like a

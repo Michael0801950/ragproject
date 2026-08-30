@@ -18,6 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 
+import run_agent_benchmark as bench  # noqa: E402
 from run_agent_benchmark import select_queries  # noqa: E402
 
 QUERIES = [
@@ -153,3 +154,83 @@ class TestTheBaselineRecipe:
         got = select_queries(QUERIES, None, None, None, "complex-overview-three")
         assert "complex-overview-three" not in ids(got)
         assert len(got) == len(QUERIES) - 1
+
+
+class TestRunRecordIsDiagnosable:
+    """A paid run must explain its own failures.
+
+    The 2026-08-29 baseline cost $7.52 and recorded only scores. Five complex queries
+    scored correctness=1 and the artifact could not say why -- whether retrieval never
+    surfaced the fact, or surfaced it and the answer ignored it. Those are different
+    bugs with different fixes, and telling them apart meant inferring from the needle
+    text and then re-running retrieval by hand. These fields exist so the next failure
+    costs nothing to diagnose.
+    """
+
+    def test_new_fields_default_so_the_golden_fixture_still_constructs(self) -> None:
+        """``tests/test_benchmark_gate.py`` builds Records positionally with 11 args."""
+        r = bench.Record("q", "simple", "simple", True, 0, 0, 1.0, 2.0, None, None, None)
+        assert r.answer == ""
+        assert r.sources == ()
+        assert r.needles_found == ()
+
+    def test_a_populated_record_carries_the_diagnosis(self) -> None:
+        r = bench.Record(
+            "q",
+            "complex",
+            "complex",
+            True,
+            3,
+            0,
+            10.0,
+            100.0,
+            False,
+            None,
+            None,
+            "an answer that missed",
+            (("Report A", "what came back instead"),),
+            (),
+        )
+        assert r.answer == "an answer that missed"
+        assert r.sources[0][0] == "Report A"
+
+    def test_needles_found_distinguishes_the_two_failure_modes(self) -> None:
+        """Empty needles_found + populated sources = retrieval never surfaced the fact.
+
+        Populated needles_found + a low correctness score = it was retrieved and the
+        answer did not use it. The 2026-08-29 run could not tell these apart at all.
+        """
+        retrieval_missed = bench.Record(
+            "a",
+            "complex",
+            "complex",
+            True,
+            3,
+            0,
+            1.0,
+            1.0,
+            False,
+            None,
+            None,
+            "answer",
+            (("Report A", "unrelated text"),),
+            (),
+        )
+        answer_ignored_it = bench.Record(
+            "b",
+            "complex",
+            "complex",
+            True,
+            3,
+            0,
+            1.0,
+            1.0,
+            True,
+            None,
+            None,
+            "answer",
+            (("Report A", "USD 975 billion"),),
+            ("USD 975 billion",),
+        )
+        assert retrieval_missed.needles_found == ()
+        assert answer_ignored_it.needles_found == ("USD 975 billion",)

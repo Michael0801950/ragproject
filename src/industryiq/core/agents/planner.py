@@ -87,7 +87,8 @@ class LlmPlanner(Planner):
         nodes = _parse_nodes(self._llm.generate(self._prompt(catalog, question)), capabilities)
         if nodes is None:
             nodes = _fallback_nodes(question, capabilities)
-        if len(nodes) > self._max_nodes:
+        regrouped = len(nodes) > self._max_nodes
+        if regrouped:
             nodes = self._regrouped(catalog, question, capabilities, nodes)
         kept = _trim_to_budget(nodes, self._max_nodes)
         return Plan(
@@ -95,6 +96,7 @@ class LlmPlanner(Planner):
             question=question,
             nodes=tuple(kept),
             trimmed=len(nodes) - len(kept),
+            regrouped=regrouped,
         )
 
     def _prompt(self, catalog: str, question: str, correction: str = "") -> str:

@@ -101,12 +101,21 @@ class Plan:
     only the planner knows it and only synthesis can disclose it -- an answer built
     from a trimmed plan reads exactly as complete as one built from a whole plan, so
     the count is what lets the response say otherwise. See ``AGENT_MAX_PLAN_NODES``.
+
+    ``regrouped`` says whether the planner was sent back to fit the budget. It exists
+    because ``trimmed`` cannot answer that question: a *successful* regroup reports
+    ``trimmed=0``, identical to a plan that fit first time, since ``trimmed`` counts only
+    what the trim dropped *after* a regroup failed. So on the most interesting plan of
+    the 2026-08-23 baseline -- the one query that hit the ceiling of 8 exactly -- the
+    record could not say whether the model produced 8 unaided or was talked down from
+    more. One bool, and the budget stops being unobservable.
     """
 
     run_id: str
     question: str
     nodes: tuple[PlanNode, ...]
     trimmed: int = 0
+    regrouped: bool = False
 
     def node_ids(self) -> set[str]:
         """The set of all node ids in the plan."""

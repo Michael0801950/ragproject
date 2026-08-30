@@ -179,3 +179,27 @@ def test_an_under_budget_plan_never_pays_for_a_retry() -> None:
     assert len(llm.prompts) == 1  # one call, and no correction in it
     assert "previous plan" not in llm.prompts[0]
     assert plan.trimmed == 0
+
+
+def test_a_plan_that_fits_is_not_marked_regrouped() -> None:
+    """``trimmed=0`` cannot answer this on its own -- a successful regroup also reports 0."""
+    llm = FakeLLM('{"nodes": [{"node_id": "n1", "capability": "industry_analysis", "inputs": {}}]}')
+    plan = LlmPlanner(llm, max_nodes=8).plan("r", "q", {"industry_analysis": "d"})
+    assert plan.regrouped is False
+    assert plan.trimmed == 0
+
+
+def test_an_over_budget_plan_records_that_it_was_regrouped() -> None:
+    """The 2026-08-23 baseline's one ceiling-width plan could not report this."""
+    over = ", ".join(
+        f'{{"node_id": "n{i}", "capability": "industry_analysis", "inputs": {{}}}}'
+        for i in range(1, 6)
+    )
+    fits = ", ".join(
+        f'{{"node_id": "n{i}", "capability": "industry_analysis", "inputs": {{}}}}'
+        for i in range(1, 3)
+    )
+    llm = ScriptedLLM(f'{{"nodes": [{over}]}}', f'{{"nodes": [{fits}]}}')
+    plan = LlmPlanner(llm, max_nodes=2).plan("r", "q", {"industry_analysis": "d"})
+    assert plan.regrouped is True
+    assert plan.trimmed == 0  # the regroup succeeded, so nothing was dropped
