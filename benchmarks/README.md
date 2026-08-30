@@ -350,43 +350,50 @@ A needle is a verbatim phrase from the corpus that a correct answer must contain
 jobs: it decides `rag_hit` (did retrieval surface the chunk?) and it is the reference answer
 handed to the judge. **A bad needle makes the gate lie in both.**
 
-The procedure, which is worth following literally:
+**Run `scripts/check_needles.py`. Do not hand-verify.** It checks the two things that
+must both hold, and the second is the one prose kept failing to convey:
 
-1. **Find the sentence that answers the query**, using the app's own retrieval rather than
-   grepping — that way you anchor to a chunk the retriever can actually reach.
-2. **Copy a distinctive phrase verbatim**, including the number. Matching is
-   parser-tolerant (`textmatch.normalize`), so whitespace and punctuation drift is fine,
-   but a *reworded* sentence will not match, by design.
-3. **Count how many chunks contain it.** This is the step people skip, and it needs no
-   provider — just the corpus:
+```bash
+python scripts/check_needles.py --check                       # existence + retrieve-tier reach
+python scripts/check_needles.py --run documentation/agent-baseline-<date>.json
+```
 
-   ```python
-   # python - <<'PY'   (needs DATABASE_URL; no API key, no cost)
-   import sys, psycopg
-   sys.path.insert(0, "benchmarks")
-   import textmatch
-   from industryiq.config import get_settings
+| check | question | how it fails |
+|---|---|---|
+| **exists** | is the fact in the corpus, and distinctively? | 0 chunks = never resolves, query silently ungraded · >12 = matches noise |
+| **reaches** | does *this query's* retrieval return it? | the answer is graded against a fact it never saw |
 
-   NEEDLES = ["incidents rose to 233 in 2024", "USD 975 billion"]   # candidates
-   with psycopg.connect(get_settings().database_url) as c:
-       rows = c.execute("SELECT metadata->>'title', metadata->>'text' FROM chunks").fetchall()
-   norm = [(t, textmatch.normalize(x or "")) for t, x in rows]
-   for n in NEEDLES:
-       hits = [t for t, x in norm if textmatch.normalize(n) in x]
-       print(f"{len(hits):>5} chunks  {n!r}  first: {hits[0] if hits else 'NO MATCH'}")
-   PY
-   ```
+**Existence is not reachability, and that distinction cost a $7.52 run.** This section used
+to teach only the chunk count and call it sufficient. It is not. `$285.9 billion` sits in
+exactly 3 chunks — a textbook pass — yet under the shipped strategy router the query "How
+much did U.S. private AI investment reach in 2025?" never ranks that chunk into the top *k*.
+The needle resolves, the retrieval misses, and `rag_hit` is false for a fact that is
+demonstrably in the corpus. Every bad needle written in August passed the old check.
 
-   **Under ~12 chunks, and the first match is the document that answers the query** — that
-   is a good needle. Hundreds means it will match noise; zero means it never resolves and
-   the query silently stops being graded.
+**Why the tool imports the benchmark's components instead of building its own.** Reachability
+is only meaningful against the retrieval a paid run will actually use. Hand-rolling a
+`RetrievalService` to check against is precisely how the benchmark came to retrieve
+differently from the app (fixed vs. LLM strategy routing — see the note in
+`build_components`), and a checker with the same drift would certify needles for a stack
+nobody runs.
 
-**Why step 3 exists.** The needle for `retrieve-ai-incidents` was the bare string `233`. It
-matched **228 of 38,434 chunks** — page numbers, table cells, and, ranked above the real
-answer, the line number in `Appendix I. State of AI Incident Tracking and Disclosure 233`
-from a NIST document. So `rag_hit` on one of only three graded queries could pass on a chunk
-about nothing at all. It is now anchored to `incidents rose to 233 in 2024` (3 chunks) plus
-`56.4% increase` (5 chunks).
+**Complex queries need a run.** Their retrieval happens inside planner-written subtasks, not
+on the query text, so reachability is undefined until a plan exists. `--run` reads the `plan`
+each query produced — recorded since 2026-08-29 — and checks the needle against those actual
+sub-questions. Against an older run the tool says `unknown (run predates plan recording)`
+rather than guessing.
+
+**Reachability still is not correctness.** A needle can exist, be distinctive, be reachable,
+and remain wrong — because it answers a *different question* than the one asked. That is what
+put five complex queries at `correctness=1` on 2026-08-29: "market size" questions given
+net-income and private-investment figures. The tool prints each query's `asks:` line beside
+its needles precisely so a human reads them together. **No tool decides this one.**
+
+**Why the existence floor exists.** The needle for `retrieve-ai-incidents` was the bare string
+`233`, in **228 of 38,434 chunks** — page numbers, table cells, and, ranked above the real
+answer, the line number in `Appendix I. State of AI Incident Tracking and Disclosure 233` from
+a NIST document. `rag_hit` on one of only three graded queries could pass on a chunk about
+nothing. It is now `incidents rose to 233 in 2024` (3 chunks) plus `56.4% increase` (5).
 
 **Do not force a needle.** `retrieve-healthcare-adoption` and `retrieve-agriculture-market`
 are deliberately ungraded: the corpus has no crisp figure for either, and the near-misses
