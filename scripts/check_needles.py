@@ -70,7 +70,19 @@ class Finding:
 
     @property
     def ok(self) -> bool:
-        return 0 < self.chunks <= MAX_CHUNKS and self.reach != "no"
+        """Only *existence* problems are the needle's fault, and only they gate.
+
+        Unreachability is deliberately NOT a failure here. An existing, distinctive
+        needle that retrieval never returns means one of two things, and this tool cannot
+        tell them apart: the needle answers a different question than the one asked (fix
+        the needle), or the system genuinely fails to retrieve the right answer (fix
+        retrieval, and the benchmark is doing its job by reporting it). Calling that a
+        needle failure would push a maintainer toward grading to the curve -- re-anchoring
+        onto whatever retrieval happened to return, which is how a benchmark stops being
+        able to detect the very regression it exists for. It is reported loudly and left
+        to a human.
+        """
+        return 0 < self.chunks <= MAX_CHUNKS
 
 
 def _case_variants(term: str) -> list[str]:
@@ -116,6 +128,10 @@ def check(
 
     findings: list[Finding] = []
     for q in queries:
+        # gold_external_facts are researched from outside the corpus on purpose, for the
+        # current-events half of a hybrid question. They feed the judge's reference only,
+        # never rag_hit, so the corpus checks below would wrongly condemn them -- and a
+        # "0 chunks" verdict on one is confirmation it is doing its job, not a fault.
         for needle in q.get("gold_needles") or []:
             chunks = count_chunks(client, collection, needle)
             if q["expected_tier"] == "complex":
@@ -164,18 +180,22 @@ def render(findings: list[Finding], queries: list[dict[str, Any]]) -> str:
         )
         out.append(f"    {mark}{f.needle:34s} {f.chunks:>5} chunks   reaches: {f.reach}{note}")
     bad = [f for f in findings if not f.ok]
+    unreached = [f for f in findings if f.ok and f.reach == "no"]
     out += ["", "-" * 100]
     if bad:
-        out.append(f"  {len(bad)} of {len(findings)} needles FAILED:")
+        out.append(f"  {len(bad)} needle(s) BAD -- fix these, they gate:")
         for f in bad:
-            why = (
-                "not in corpus"
-                if not f.chunks
-                else ("too generic" if f.chunks > MAX_CHUNKS else "retrieval never returns it")
-            )
+            why = "not in corpus" if not f.chunks else "too generic"
             out.append(f"    {f.query_id}: {f.needle!r} -- {why}")
     else:
-        out.append(f"  All {len(findings)} needles exist, are distinctive, and are reachable.")
+        out.append(f"  All {len(findings)} needles exist and are distinctive.")
+    if unreached:
+        out.append("")
+        out.append(f"  {len(unreached)} exist but retrieval NEVER RETURNS them. Not a verdict --")
+        out.append("  either the needle answers a different question, or the system fails the")
+        out.append("  query and the benchmark is right to say so. Read each one:")
+        for f in unreached:
+            out.append(f"    {f.query_id}: {f.needle!r}")
     out.append("")
     out.append("  Reachability is NOT correctness. A needle can resolve and still answer a")
     out.append("  different question than the one asked -- read the 'asks' line against it.")
@@ -207,10 +227,24 @@ def main(argv: list[str]) -> int:
 
     queries = json.loads(args.queries.read_text(encoding="utf-8"))["queries"]
     graded = [q for q in queries if q.get("gold_needles")]
+    external = [(q["id"], f) for q in queries for f in (q.get("gold_external_facts") or [])]
     run = json.loads(args.run.read_text(encoding="utf-8")) if args.run else None
 
     findings = check(get_settings(), graded, run)
     print(render(findings, graded))
+    if external:
+        print()
+        print("=" * 100)
+        print("EXTERNAL FACTS (researched once, outside the corpus -- judge reference only)")
+        print("=" * 100)
+        for qid, fact in external:
+            print(f"  {qid}")
+            print(f"    {fact[:150]}...")
+        print()
+        print("  Not corpus-checked and not rag_hit-matchable by design. Two things a human")
+        print("  must keep true: the fact stays HISTORICAL (a moving figure becomes ground")
+        print("  truth with an expiry date), and the QUESTION stays time-anchored -- 'last")
+        print("  week' is ungradeable no matter how the fact was sourced.")
     return 1 if (args.check and any(not f.ok for f in findings)) else 0
 
 

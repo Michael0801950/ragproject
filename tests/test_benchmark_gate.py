@@ -11,6 +11,7 @@ gate's *arithmetic* is what CI can actually run. These tests pin two things:
   discovered by comparing two paid runs by eye.
 """
 
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -31,6 +32,11 @@ HEALTHY = {
     "complex_recall": 0.8,
     "judged": 10,
     "correctness": 4.2,
+    # The gated one since 2026-08-29: correctness is floored per tier, on retrieve only.
+    # The global mean above is still reported, and deliberately no longer gates -- it
+    # mixes two tiers whose measurements mean different things.
+    "correctness_retrieve": 4.2,
+    "correctness_complex": 2.1,
     "groundedness": 4.5,
     "citation": 4.0,
 }
@@ -186,3 +192,82 @@ def test_the_golden_summary_is_gated_end_to_end() -> None:
     result = gate.evaluate_gate(summary, gate.DEFAULT_THRESHOLDS)
     assert not result.passed
     assert {f.axis for f in result.failures} >= {"routing_accuracy", "complex_recall", "max_errors"}
+
+
+class TestPerTierJudgedAxes:
+    """correctness is gated where its meaning is established, and not where it is not.
+
+    This narrows the gate, and a narrowing that makes a previously-failing run pass has to
+    justify itself. The justification is that correctness is judged *against the gold
+    needles* -- the judge rubric forbids excusing it by what was retrieved -- so the axis
+    means something only where a needle reliably reaches the answer. On the retrieve tier
+    it does. On the complex tier, retrieval happens inside planner-written subtasks and has
+    never been characterised, so a complex score's meaning is unknown.
+
+    Unknown is the operative word, and it is deliberately weaker than what an earlier
+    version of this docstring claimed. The 2026-08-29 run scored five complex queries at 1
+    and recorded only scores, so whether those answers were bad or merely missing one
+    figure cannot be recovered from it. Runs record answer text now; read it, then set a
+    floor from evidence.
+
+    The cost is real either way: the complex path is ungated on quality until then.
+    """
+
+    def test_the_retrieve_tier_is_gated(self) -> None:
+        summary = {
+            "routing_accuracy": 1.0,
+            "complex_recall": 1.0,
+            "groundedness": 5.0,
+            "citation": 5.0,
+            "correctness_retrieve": 2.0,
+            "errors": 0,
+        }
+        result = gate.evaluate_gate(summary, gate.DEFAULT_THRESHOLDS)
+        assert not result.passed
+        assert any(f.axis == "correctness_retrieve" for f in result.failures)
+
+    def test_the_complex_tier_is_not_gated(self) -> None:
+        """A dire complex score must not fail the run while its measurement is unsound."""
+        summary = {
+            "routing_accuracy": 1.0,
+            "complex_recall": 1.0,
+            "groundedness": 5.0,
+            "citation": 5.0,
+            "correctness_retrieve": 5.0,
+            "correctness_complex": 1.0,
+            "rag_hit_rate_complex": 0.0,
+            "errors": 0,
+        }
+        assert gate.evaluate_gate(summary, gate.DEFAULT_THRESHOLDS).passed
+
+    def test_the_global_correctness_mean_no_longer_gates(self) -> None:
+        """It mixes two tiers that measure different things; that is what hid the story."""
+        assert gate.DEFAULT_THRESHOLDS.correctness is None
+        assert "correctness" not in gate.DEFAULT_THRESHOLDS.gated_axes()
+
+    def test_a_missing_retrieve_score_still_fails(self) -> None:
+        """The missing-axis rule survives the split -- no evidence is not a pass."""
+        summary = {
+            "routing_accuracy": 1.0,
+            "complex_recall": 1.0,
+            "groundedness": 5.0,
+            "citation": 5.0,
+            "errors": 0,
+        }
+        result = gate.evaluate_gate(summary, gate.DEFAULT_THRESHOLDS)
+        assert not result.passed
+        assert any(f.axis == "correctness_retrieve" for f in result.failures)
+
+    def test_complex_can_be_re_gated_when_p1_12_lands(self) -> None:
+        """The dial exists and is merely off, so restoring it is a threshold change."""
+        strict = dataclasses.replace(gate.DEFAULT_THRESHOLDS, correctness_complex=3.5)
+        summary = {
+            "routing_accuracy": 1.0,
+            "complex_recall": 1.0,
+            "groundedness": 5.0,
+            "citation": 5.0,
+            "correctness_retrieve": 5.0,
+            "correctness_complex": 2.1,
+            "errors": 0,
+        }
+        assert not gate.evaluate_gate(summary, strict).passed

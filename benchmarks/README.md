@@ -395,6 +395,26 @@ answer, the line number in `Appendix I. State of AI Incident Tracking and Disclo
 a NIST document. `rag_hit` on one of only three graded queries could pass on a chunk about
 nothing. It is now `incidents rose to 233 in 2024` (3 chunks) plus `56.4% increase` (5).
 
+**For the current-events half of a hybrid query, use `gold_external_facts`.** A needle must
+be findable in the corpus, so a question that asks for reports *and* recent news could only
+ever be graded on half its answer. Research the fact once, write it down, and it joins the
+judge's REFERENCE — the judge grades on meaning and never touches the corpus, so a researched
+fact works as well as a mined one.
+
+```jsonc
+{
+  "id": "complex-semis-plus-current-controls",
+  "gold_needles": ["USD 975 billion"],                      // corpus: rag_hit + reference
+  "gold_external_facts": ["On 14 January 2026 the U.S. ..."] // reference only
+}
+```
+
+Keep them separate: as `gold_needles` they would fail the corpus check and could never match
+`rag_hit`, which reads retrieved chunk **text** (`web_search` returns `{source, title}` with
+no page content). Two rules no tool can enforce — the **fact** must be historical, or the
+reference acquires an expiry date; and the **question** must be time-anchored, because "last
+week" is ungradeable however the fact was sourced.
+
 **Do not force a needle.** `retrieve-healthcare-adoption` and `retrieve-agriculture-market`
 are deliberately ungraded: the corpus has no crisp figure for either, and the near-misses
 (a KPMG "keeping pace with AI development" stat, an India-specific agritech number) answer a
@@ -418,6 +438,45 @@ narrowed run can never be mistaken for a baseline.
 would exclude nothing and spend *more* than you asked. The failure modes point opposite
 ways, so only one of them can be allowed to pass quietly. Validation happens before any
 provider is constructed.
+
+## The quality gate
+
+`--gate` turns the summary into a pass/fail verdict and a non-zero exit. Floors live in
+`gate.py::DEFAULT_THRESHOLDS`, or in a `--thresholds` JSON file so CI pins numbers in config
+rather than source. **A gated axis missing from the summary FAILS** — "no evidence" must not
+read as "passed", which is the rule that separates a gate from a decoration.
+
+| gated | floor | not gated |
+|---|---|---|
+| `routing_accuracy` | 0.70 | global `correctness` |
+| `complex_recall` | 0.60 | `correctness_complex` |
+| `groundedness` | 3.5 | `rag_hit_rate` (global and per-tier) |
+| `citation` | 3.0 | |
+| `correctness_retrieve` | 3.5 | |
+| `max_errors` | 0 | |
+
+**Why `correctness` is gated per tier and only on `retrieve`.** correctness is judged
+*against the gold needles* — the judge rubric says explicitly that it must not be excused by
+what was retrieved — so a needle the retrieval did not return forces a score of 1 whatever the
+answer said. That makes the axis meaningful only where a needle reliably reaches the answer.
+It does on the retrieve tier. On the complex tier, retrieval happens inside planner-written
+subtasks and has never been characterised, so a complex score's *meaning* is unknown rather
+than known-bad — which is a reason to withhold a floor, not to assume one.
+
+The split is also what makes a run readable. The 2026-08-29 baseline scored **retrieve 4.000
+/ complex 2.143**; the global mean of 2.917 failed a 3.5 floor the retrieve tier cleared
+comfortably, and read as a regression it was not.
+
+`groundedness` and `citation` judge the answer against whatever context it actually got, so
+they mean the same thing on either tier and stay global.
+
+**What this costs, stated plainly:** the complex path — 13 of 23 queries and most of the
+spend — is currently **ungated on answer quality**. `correctness_complex` exists and is set
+to `None`, so restoring it once the complex measurement is understood (P1-12) is a threshold
+change, not new code.
+
+Axes are bucketed by `expected_tier`, not `actual_tier`: the labelled tier keeps the
+denominator stable across runs, and a mis-route is already caught by `routing_accuracy`.
 
 ## Routing drift alarm (`--route-only`)
 

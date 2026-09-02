@@ -383,10 +383,19 @@ def evaluate(
                 if any(textmatch.contains_needle(h.metadata.get("text", ""), n) for h in hits)
             )
 
+        # Facts researched once from outside the corpus, for questions whose answer is
+        # partly current events. They join the judge's REFERENCE but never rag_hit:
+        # `web_search` returns {source, title} with no page text, so nothing could match
+        # them in retrieved context. Only stable, dated, historical facts belong here --
+        # a moving figure would turn the reference into ground truth with an expiry date,
+        # and a time-relative question ("last week") is ungradeable however it is sourced.
+        external = q.get("gold_external_facts") or []
+        reference = " / ".join([*(needles or []), *external])
+
         verdict: judge_lib.JudgeVerdict | None = None
-        if judge is not None and needles and error is None:
+        if judge is not None and reference and error is None:
             try:
-                verdict = judge.score(q["query"], " / ".join(needles), hits, text)
+                verdict = judge.score(q["query"], reference, hits, text)
             except Exception as exc:  # noqa: BLE001
                 error = f"judge: {type(exc).__name__}: {exc}"
 
@@ -442,6 +451,8 @@ def evaluate(
         if not route_only:
             row["answer"] = text
             row["sources"] = [{"label": lab, "excerpt": exc} for lab, exc in records[-1].sources]
+        if external:
+            row["external_facts"] = list(external)
         if needles is not None and not route_only:
             row["needles_found"] = list(needles_found)
             row["needles_missed"] = [n for n in needles if n not in needles_found]
@@ -499,6 +510,34 @@ def summarize(records: list[Record]) -> dict[str, Any]:
         summary["rag_hit_rate"] = round(
             _mean([1.0 if r.rag_hit else 0.0 for r in records if r.rag_hit is not None]), 3
         )
+        # correctness and rag_hit_rate ALSO split per tier, because only those two depend
+        # on the gold needles -- correctness is judged against them as the reference, and
+        # rag_hit_rate is literally whether one was retrieved. groundedness and citation
+        # judge the answer against whatever context it got, so they mean the same thing on
+        # either tier and stay global.
+        #
+        # The split exists because one number was hiding a difference between the tiers.
+        # correctness is judged against the needles, so it means something only where a
+        # needle reliably reaches the answer -- true on the retrieve tier, uncharacterised
+        # on the complex tier, where retrieval happens inside planner-written subtasks.
+        # Averaging the two produced a single 2.917 on 2026-08-29 that read as a
+        # regression; split, the same run is retrieve 4.000 and complex 2.143, which is
+        # the difference worth seeing.
+        #
+        # Bucketed by `expected_tier`, not `actual_tier`: the labelled tier keeps the
+        # denominator stable across runs, and a mis-route is already caught by
+        # routing_accuracy rather than needing to move a query between buckets.
+        for tier in TIERS:
+            graded = [r for r in records if r.expected_tier == tier and r.verdict is not None]
+            if graded:
+                summary[f"correctness_{tier}"] = round(
+                    _mean([r.verdict.correctness for r in graded if r.verdict]), 3
+                )
+            hits = [r for r in records if r.expected_tier == tier and r.rag_hit is not None]
+            if hits:
+                summary[f"rag_hit_rate_{tier}"] = round(
+                    _mean([1.0 if r.rag_hit else 0.0 for r in hits]), 3
+                )
     return summary
 
 

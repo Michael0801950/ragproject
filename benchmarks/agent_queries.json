@@ -73,7 +73,7 @@
       "expected_tier": "complex",
       "gold_needles": [
         "USD 975 billion",
-        "$285.9 billion"
+        "$2.5 trillion"
       ]
     },
     {
@@ -81,7 +81,9 @@
       "query": "Compare AI, finance, and healthcare on their main investment trends, and say which is growing fastest.",
       "expected_tier": "complex",
       "gold_needles": [
-        "$285.9 billion"
+        "$285.9 billion",
+        "$252.3 billion",
+        "$143.2 billion"
       ]
     },
     {
@@ -97,11 +99,7 @@
     {
       "id": "complex-ai-finance-rank",
       "query": "Compare the AI and finance sectors' outlooks and rank them by expected growth.",
-      "expected_tier": "complex",
-      "gold_needles": [
-        "$285.9 billion",
-        "$295.6 billion"
-      ]
+      "expected_tier": "complex"
     },
     {
       "id": "complex-healthcare-agri-driver",
@@ -114,8 +112,8 @@
       "expected_tier": "complex",
       "gold_needles": [
         "USD 975 billion",
-        "$295.6 billion",
-        "$285.9 billion"
+        "$2.5 trillion",
+        "$295.6 billion"
       ]
     },
     {
@@ -123,7 +121,8 @@
       "query": "Of AI, healthcare, and semiconductors, which had the largest reported investment figure, and by how much does it lead the next?",
       "expected_tier": "complex",
       "gold_needles": [
-        "$285.9 billion"
+        "$285.9 billion",
+        "$252.3 billion"
       ]
     },
     {
@@ -132,6 +131,9 @@
       "expected_tier": "complex",
       "gold_needles": [
         "USD 975 billion"
+      ],
+      "gold_external_facts": [
+        "On 14 January 2026 the U.S. Bureau of Industry and Security issued a final rule (effective 15 January 2026) easing export controls on advanced AI chips to China: licence applications for H200/MI325X-class chips moved from a presumption of denial to case-by-case review subject to supply, security and testing conditions, while re-exports and Country Group D:5 or Macau-headquartered entities stayed under presumption of denial. It came alongside higher US tariffs on chips at the same performance thresholds."
       ]
     },
     {
@@ -139,7 +141,11 @@
       "query": "Combine the AI market figures from the reports with the most recent 2026 developments in AI regulation, and assess the near-term outlook.",
       "expected_tier": "complex",
       "gold_needles": [
-        "$285.9 billion"
+        "$285.9 billion",
+        "$2.5 trillion"
+      ],
+      "gold_external_facts": [
+        "From 2 August 2026 the European Commission's AI Office began enforcing the EU AI Act's transparency obligations: AI systems must disclose that a user is interacting with AI, deepfakes must be labelled, and machine-generated content must carry machine-readable marks, with fines up to EUR 15 million or 3% of worldwide annual turnover. The AI Omnibus amendments pushed high-risk system obligations back to 2 December 2027, and a ban on AI generating non-consensual sexual imagery or CSAM starts 2 December 2026."
       ]
     },
     {

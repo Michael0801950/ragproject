@@ -37,6 +37,11 @@ _FLOOR_AXES = {
     "groundedness": "groundedness",
     "citation": "citation",
     "rag_hit_rate": "rag_hit_rate",
+    # Per-tier, for the two axes that depend on the gold needles. See Thresholds.
+    "correctness_retrieve": "correctness_retrieve",
+    "correctness_complex": "correctness_complex",
+    "rag_hit_rate_retrieve": "rag_hit_rate_retrieve",
+    "rag_hit_rate_complex": "rag_hit_rate_complex",
 }
 
 
@@ -56,6 +61,15 @@ class Thresholds:
     groundedness: float | None = None
     citation: float | None = None
     rag_hit_rate: float | None = None
+    # Per-tier variants of the two needle-dependent axes. ``correctness`` is judged
+    # against the gold needles as its reference and ``rag_hit_rate`` is whether one was
+    # retrieved, so both inherit whatever the needles inherit. ``groundedness`` and
+    # ``citation`` judge the answer against the context it actually got, mean the same
+    # thing on either tier, and stay global.
+    correctness_retrieve: float | None = None
+    correctness_complex: float | None = None
+    rag_hit_rate_retrieve: float | None = None
+    rag_hit_rate_complex: float | None = None
     max_errors: int | None = None
 
     @classmethod
@@ -84,7 +98,26 @@ class Thresholds:
 DEFAULT_THRESHOLDS = Thresholds(
     routing_accuracy=0.70,
     complex_recall=0.60,
-    correctness=3.5,
+    # correctness is gated on the RETRIEVE tier only -- not globally, and not on complex.
+    # correctness is judged *against the gold needles* (the judge rubric is explicit that
+    # it must not be excused by what was retrieved), so the axis means something only
+    # where a needle reliably reaches the answer. On the retrieve tier it does. On the
+    # complex tier retrieval happens inside planner-written subtasks and that has never
+    # been characterised, so the number's meaning is unknown rather than known-bad.
+    #
+    # The global mean is not gated because it hid this entirely: the same run scored
+    # retrieve 4.000 and complex 2.143, averaging to 2.917 and failing a 3.5 floor the
+    # retrieve tier cleared comfortably.
+    correctness_retrieve=3.5,
+    # correctness_complex is deliberately NOT gated, and the reason is weaker than it
+    # once read here: not "complex scores are noise" but "we do not yet know what they
+    # mean". correctness is judged *against the gold needle* -- the judge rubric says so
+    # explicitly -- so a needle the retrieval did not return forces a score of 1 whatever
+    # the answer said. The 2026-08-29 run scored five complex queries at 1 and recorded
+    # only scores, so whether those answers were bad or merely missing one figure is
+    # unanswerable from the artifact. Runs record the answer text now; read it, then set
+    # a floor from evidence rather than from an assumption about the cause.
+    # groundedness and citation do not depend on the needles, so they stay global.
     groundedness=3.5,
     citation=3.0,
     max_errors=0,

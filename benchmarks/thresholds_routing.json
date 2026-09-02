@@ -5,5 +5,9 @@
   "groundedness": null,
   "citation": null,
   "rag_hit_rate": null,
-  "max_errors": 0
+  "max_errors": 0,
+  "correctness_retrieve": null,
+  "correctness_complex": null,
+  "rag_hit_rate_retrieve": null,
+  "rag_hit_rate_complex": null
 }
