@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from industryiq.core.agents.capabilities import (
+    MAX_WEB_SEARCH_RESUMES,
     CrashOnceHook,
     IndustryAnalysisCapability,
     WebSearchCapability,
@@ -124,3 +125,91 @@ def test_no_failure_targeting_limits_crashes() -> None:
     hook("n1")  # not targeted -> never crashes
     with pytest.raises(WorkerCrash):
         hook("n2")
+
+
+class _PausingMessages:
+    """Pauses for a fixed number of turns, reporting searches spent on each response."""
+
+    def __init__(self, pauses: int, searches_each: int) -> None:
+        self._pauses = pauses
+        self._searches_each = searches_each
+        self.calls: list[dict[str, object]] = []
+
+    def create(self, **kwargs: object) -> object:
+        self.calls.append(kwargs)
+        paused = len(self.calls) <= self._pauses
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="answer", citations=[])],
+            stop_reason="pause_turn" if paused else "end_turn",
+            usage=SimpleNamespace(
+                server_tool_use=SimpleNamespace(web_search_requests=self._searches_each)
+            ),
+        )
+
+
+class _PausingAnthropic:
+    def __init__(self, pauses: int, searches_each: int) -> None:
+        self.messages = _PausingMessages(pauses, searches_each)
+
+
+def _budgets(client: _PausingAnthropic) -> list[int]:
+    """max_uses granted per call. A call with no tools is the final answer-only turn."""
+    return [
+        c["tools"][0]["max_uses"]  # type: ignore[index]
+        for c in client.messages.calls
+        if c["tools"]  # type: ignore[index]
+    ]
+
+
+def test_the_search_budget_is_spent_down_across_the_resume_loop() -> None:
+    """``max_uses`` is per-request, so a resumed loop used to get a fresh budget each time.
+
+    With ``max_searches=5`` and a loop bounded at ``max_searches + 2``, the real ceiling
+    was 5 x 7 = 35 searches for a configured 5 -- and searches are the server tool's own
+    billable unit, charged on top of the tokens their results consume. The budget now
+    carries across iterations.
+    """
+    client = _PausingAnthropic(pauses=3, searches_each=2)
+    WebSearchCapability(model_id="m", client=client, max_searches=5).run({"question": "q"})
+    assert _budgets(client) == [5, 3, 1]  # 5 -> spent 2 -> spent 2 -> exhausted
+
+
+def test_an_exhausted_budget_still_buys_an_answer() -> None:
+    """``pause_turn`` means the model stopped mid-turn, so its content so far is search
+    results and maybe partial prose -- often with no answer in it. Returning that would
+    trade an overspend for an empty summary. The last step withholds the tool and lets
+    the model write from what it found."""
+    client = _PausingAnthropic(pauses=99, searches_each=5)
+    WebSearchCapability(model_id="m", client=client, max_searches=5).run({"question": "q"})
+    calls = client.messages.calls
+    assert len(calls) == 2  # the search call, then the answer-only call
+    assert calls[0]["tools"], "the first call may search"
+    assert calls[-1]["tools"] == [], "the last call may not"
+
+
+def test_total_searches_never_exceed_the_configured_budget() -> None:
+    """The property that failed before: the sum of granted budgets, not the per-call one."""
+    client = _PausingAnthropic(pauses=99, searches_each=1)
+    WebSearchCapability(model_id="m", client=client, max_searches=4).run({"question": "q"})
+    assert _budgets(client) == [4, 3, 2, 1]
+    # The old behaviour granted `max_searches` on every one of `max_searches + 2` calls.
+    assert sum(_budgets(client)) < 4 * (4 + 2)
+
+
+def test_the_resume_bound_is_independent_of_the_search_budget() -> None:
+    """It used to be ``max_searches + 2``, so a wider search budget silently bought more
+    round trips. They measure different things: resumes are provider calls, max_uses is
+    web reads."""
+    client = _PausingAnthropic(
+        pauses=99, searches_each=0
+    )  # never spends, so only the bound stops it
+    WebSearchCapability(model_id="m", client=client, max_searches=20).run({"question": "q"})
+    assert len(client.messages.calls) == MAX_WEB_SEARCH_RESUMES
+
+
+def test_an_unreadable_usage_block_does_not_stall_the_loop() -> None:
+    """Telemetry must never fail its request: an unreadable count reads as 0 spent, and
+    the independent resume bound is what still terminates it."""
+    client = _PausingAnthropic(pauses=99, searches_each=0)
+    WebSearchCapability(model_id="m", client=client, max_searches=3).run({"question": "q"})
+    assert len(client.messages.calls) == MAX_WEB_SEARCH_RESUMES

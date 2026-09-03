@@ -90,6 +90,27 @@ class IndustryAnalysisCapability(Capability):
 # would need the basic "web_search_20250305"; the app pins a current model.
 WEB_SEARCH_TOOL = "web_search_20260209"
 
+# How many times a paused search turn may be resumed. Independent of the *search*
+# budget: a resume is one more provider call and is about how often the model pauses,
+# while ``max_uses`` is about how much web it reads. The two were coupled
+# (``max_searches + 2``) back when ``max_uses`` reset on every request, so a wider
+# search budget really did imply a longer loop. It no longer does, and leaving them
+# tied meant ``AGENT_WEB_SEARCH_MAX_USES=20`` silently bought 22 round trips.
+MAX_WEB_SEARCH_RESUMES = 4
+
+
+def _searches_used(usage: Any) -> int:
+    """Server-side searches billed by one response, or 0 if unreadable.
+
+    Total, like :func:`industryiq.core.usage.read_usage`: a telemetry read must never
+    fail the request carrying it. Reading 0 from a malformed response makes the budget
+    *more* permissive rather than cutting a search short on a parsing quirk -- the loop
+    bound is what still terminates it.
+    """
+    server = getattr(usage, "server_tool_use", None)
+    used = getattr(server, "web_search_requests", None)
+    return used if isinstance(used, int) and not isinstance(used, bool) and used > 0 else 0
+
 
 def _web_text(content: list[Any]) -> str:
     """Concatenate the answer text blocks of a web-search response."""
@@ -188,10 +209,18 @@ class WebSearchCapability(Capability):
     def run(self, inputs: dict[str, Any]) -> CapabilityResult:
         question = str(inputs.get("question") or inputs.get("query") or "").strip()
         messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
-        tools = [{"type": self._tool_type, "name": "web_search", "max_uses": self._max_searches}]
         message: Any = None
-        # Server-tool loop: resume a paused search turn (bounded so a stuck loop ends).
-        for _ in range(self._max_searches + 2):
+        # ``max_uses`` is declared per *request*, so passing the same tool spec on every
+        # resume handed each call a fresh budget: the real ceiling was
+        # ``max_searches * (max_searches + 2)`` -- 35 searches for a configured 5. The
+        # budget is now spent down across the whole loop, which is what a caller setting
+        # AGENT_WEB_SEARCH_MAX_USES believes they are setting. Searches are the
+        # server-side tool's own billable unit, charged on top of the tokens their
+        # results consume, so an unbounded loop overspends twice.
+        remaining = self._max_searches
+        # Bounded independently of the budget: a turn can pause without having searched,
+        # so the budget alone would not stop a loop that never spends it.
+        for _ in range(MAX_WEB_SEARCH_RESUMES):
             # Metered per iteration, not per ``run``: a resumed search turn is another
             # provider call, and a long tool loop is several of them back to back.
             if self._limiter is not None:
@@ -200,13 +229,34 @@ class WebSearchCapability(Capability):
                 model=self._model_id,
                 max_tokens=self._max_tokens,
                 messages=messages,
-                tools=tools,
+                tools=[{"type": self._tool_type, "name": "web_search", "max_uses": remaining}],
             )
+            usage = getattr(message, "usage", None)
             if self._usage is not None:
-                self._usage.record(getattr(message, "usage", None))
+                self._usage.record(usage)
+            remaining -= _searches_used(usage)
             if getattr(message, "stop_reason", None) != "pause_turn":
                 break
             messages.append({"role": "assistant", "content": message.content})
+            if remaining <= 0:
+                # Out of budget, but ``pause_turn`` means the model stopped *mid-turn*:
+                # its content so far is search results and maybe partial prose, often
+                # with no answer in it. Breaking here would trade an overspend for an
+                # empty summary and a hole in the synthesis. So spend one more call with
+                # the tool withheld -- the model cannot search, and must write its answer
+                # from what it already found. Metered like every other call in this
+                # loop -- it is a provider request, budget exhaustion notwithstanding.
+                if self._limiter is not None:
+                    acquire(self._limiter, "llm", wait_s=self._limiter_wait_s)
+                message = self._client.messages.create(
+                    model=self._model_id,
+                    max_tokens=self._max_tokens,
+                    messages=messages,
+                    tools=[],
+                )
+                if self._usage is not None:
+                    self._usage.record(getattr(message, "usage", None))
+                break
         content = list(getattr(message, "content", None) or [])
         return CapabilityResult(
             summary=_web_text(content),
